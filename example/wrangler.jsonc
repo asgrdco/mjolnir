@@ -1,0 +1,28 @@
+{
+  // Worker + Durable Object that owns both a Dynamic Worker shell and a
+  // container. The object schedules the container itself
+  // (`scheduling_policy: "durable_object"`).
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "mjolnir-example",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-06-17",
+  "compatibility_flags": ["nodejs_compat", "experimental"],
+
+  "worker_loaders": [{ "binding": "LOADER" }],
+
+  "containers": [
+    {
+      "class_name": "MjolnirAgent",
+      "scheduling_policy": "durable_object",
+      "images": {
+        "app": { "dockerfile": "./Dockerfile" }
+      }
+    }
+  ],
+
+  "durable_objects": {
+    "bindings": [{ "name": "MjolnirAgent", "class_name": "MjolnirAgent" }]
+  },
+
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MjolnirAgent"] }]
+}
