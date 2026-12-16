@@ -1,0 +1,88 @@
+// Example host: one durable object owns the workspace, the Dynamic Worker
+// shell, and the container. `alarm` and `/api` are required; see the README.
+import { DurableObject } from "cloudflare:workers";
+
+import {
+  getWorkspace,
+  WorkspaceProxy,
+  WorkspaceServiceProxy,
+  withWorkspace,
+  type WorkspaceOptions,
+} from "@cloudflare/computer";
+import { withWorkspaceContainer } from "@cloudflare/computer/backends/container";
+import { createMjolnir, type Mjolnir } from "@asgrd/mjolnir";
+
+export { WorkspaceProxy, WorkspaceServiceProxy };
+
+interface Env {
+  LOADER: unknown;
+  MjolnirAgent: DurableObjectNamespace;
+  GH_TOKEN?: string;
+  GITHUB_TOKEN?: string;
+  GH_ENTERPRISE_TOKEN?: string;
+  /** URL of gh.wasm. The shell isolate fetches it; it is not bundled. */
+  GH_WASM_URL: string;
+}
+
+class MjolnirBase extends withWorkspaceContainer(class extends DurableObject<Env> {}) {
+  readonly mjolnir: Mjolnir;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    const token = env.GH_TOKEN ?? env.GITHUB_TOKEN ?? env.GH_ENTERPRISE_TOKEN;
+    this.mjolnir = createMjolnir({
+      ctx,
+      storage: ctx.storage,
+      loader: env.LOADER,
+      host: { binding: "MjolnirAgent", id: ctx.id.toString(), name: ctx.id.name },
+      container: () => this,
+      getWorkspace: () => getWorkspace(this as never),
+      env: token ? { GH_TOKEN: token } : undefined,
+      gh: { wasmURL: env.GH_WASM_URL },
+      // npm and native builds want a named size. The containers block
+      // cannot set instance_type under durable_object scheduling.
+      containerOptions: { name: "app", instance: "standard-2" },
+    });
+  }
+}
+
+export class MjolnirAgent extends withWorkspace(MjolnirBase, (self) => {
+  return self.mjolnir.workspaceOptions as unknown as WorkspaceOptions;
+}) {
+  async alarm(): Promise<void> {
+    await this.mjolnir.onContainerAlarm();
+  }
+
+  override async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname === "/api") return this.mjolnir.handleFetch(request);
+    if (request.method === "POST" && url.pathname === "/exec") {
+      const body = (await request.json()) as { command?: string };
+      if (!body.command) return Response.json({ error: "command is required" }, { status: 400 });
+      const result = await this.mjolnir.exec(body.command);
+      return Response.json(result);
+    }
+    return new Response("POST /exec { command }", { status: 404 });
+  }
+
+  // AI SDK. `tools` is the object generateText / streamText expect.
+  //
+  //   import { generateText } from "ai";
+  //   const { text } = await generateText({
+  //     model,
+  //     prompt,
+  //     tools: this.mjolnir.bashTools(),
+  //   });
+  tools() {
+    return this.mjolnir.bashTools();
+  }
+}
+
+export default {
+  async fetch(request, env): Promise<Response> {
+    const url = new URL(request.url);
+    const name = url.searchParams.get("session") ?? "default";
+    const id = env.MjolnirAgent.idFromName(name);
+    return env.MjolnirAgent.get(id).fetch(request);
+  },
+} satisfies ExportedHandler<Env>;
