@@ -1,0 +1,24 @@
+import { nodeCommand, npmCommand, npxCommand, type CommandCtx, type NodeDeps } from "./commands.js";
+import { runnerSource } from "./generated/runner-source.js";
+
+/**
+ * Registered by the shell worker. `env` is the dynamic worker's bindings:
+ * `PACKAGES` (the R2 bucket) and `MJOLNIR` (the host router).
+ */
+export function nodeCommands(
+  env: NodeDeps["env"],
+  workerCommands: readonly string[],
+  registry: string,
+): Array<{ name: string; execute(args: string[], ctx: CommandCtx): Promise<{ stdout: string; stderr: string; exitCode: number }> }> {
+  const deps: NodeDeps = {
+    env,
+    registry,
+    runnerSource,
+    workerCommands: new Set(workerCommands),
+  };
+  return [
+    { name: "npm", execute: (args, ctx) => npmCommand(args, ctx, deps) },
+    { name: "npx", execute: (args, ctx) => npxCommand(args, ctx, deps) },
+    { name: "node", execute: (args, ctx) => nodeCommand(args, ctx, deps) },
+  ];
+}

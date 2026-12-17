@@ -11,6 +11,7 @@ import pythonModules from "@cloudflare/computer/shell/python";
 import { assembleMjolnir } from "./assemble.js";
 import { bashTools, createBashTool } from "./bash-tool.js";
 import { ContainerKeeper } from "./container-keeper.js";
+import { MjolnirRouter } from "./node/router.js";
 import { decideBackend } from "./routing.js";
 import { runRoutedCommand, type RoutedExec } from "./run.js";
 import type {
@@ -65,8 +66,29 @@ export function createMjolnir(options: CreateMjolnirOptions): Mjolnir {
     python: pythonModules,
     core: SHELL_CORE_MODULES,
   });
+  const calls: {
+    exec: (command: string, options: MjolnirExecOptions) => Promise<MjolnirExecResult>;
+  } = {
+    exec: async () => {
+      throw new Error("mjolnir router is not ready");
+    },
+  };
+  const loader = plan.node.enabled
+    ? wrapShellLoader(plan.shell.loader as WorkerShellLoader, () => {
+        return new MjolnirRouter({
+          workerCommands: plan.workerCommands,
+          workerBackendId: plan.workerBackendId,
+          containerBackendId: plan.containerBackendId,
+          exec: (command, options) => calls.exec(command, options),
+          loader: options.loader as ConstructorParameters<typeof MjolnirRouter>[0]["loader"],
+          holder: plan.node.holder,
+          storage: options.storage,
+          egress: plan.shell.egress as ConstructorParameters<typeof MjolnirRouter>[0]["egress"],
+        });
+      }, options.packages)
+    : (plan.shell.loader as WorkerShellLoader);
   const shell = new WorkerShellBackend({
-    loader: plan.shell.loader as WorkerShellLoader,
+    loader,
     workspace: plan.shell.workspace,
     ctx: plan.shell.ctx,
     id: plan.shell.id,
@@ -104,7 +126,7 @@ export function createMjolnir(options: CreateMjolnirOptions): Mjolnir {
     },
   };
 
-  return {
+  const mjolnir: Mjolnir = {
     workspaceOptions: {
       ...plan.workspace,
       storage: options.storage,
@@ -142,6 +164,30 @@ export function createMjolnir(options: CreateMjolnirOptions): Mjolnir {
     },
     onContainerAlarm() {
       return keeper.onAlarm();
+    },
+  };
+  calls.exec = (command, execOptions) => mjolnir.exec(command, execOptions);
+  return mjolnir;
+}
+
+function wrapShellLoader(
+  loader: WorkerShellLoader,
+  router: () => MjolnirRouter,
+  packages: CreateMjolnirOptions["packages"],
+): WorkerShellLoader {
+  return {
+    get(name, getCode) {
+      return loader.get(name, async () => {
+        const code = await getCode();
+        return {
+          ...code,
+          env: {
+            ...(code.env ?? {}),
+            MJOLNIR: router(),
+            PACKAGES: packages,
+          },
+        };
+      });
     },
   };
 }

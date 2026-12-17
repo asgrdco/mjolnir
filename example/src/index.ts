@@ -15,7 +15,9 @@ import { createMjolnir, type Mjolnir } from "@asgrd/mjolnir";
 export { WorkspaceProxy, WorkspaceServiceProxy };
 
 interface Env {
-  LOADER: unknown;
+  LOADER: WorkerLoader;
+  /** Shared R2 package cache. See the README for the key layout. */
+  PACKAGES: R2Bucket;
   MjolnirAgent: DurableObjectNamespace;
   GH_TOKEN?: string;
   GITHUB_TOKEN?: string;
@@ -39,6 +41,7 @@ class MjolnirBase extends withWorkspaceContainer(class extends DurableObject<Env
       getWorkspace: () => getWorkspace(this as never),
       env: token ? { GH_TOKEN: token } : undefined,
       gh: { wasmURL: env.GH_WASM_URL },
+      packages: env.PACKAGES,
       // npm and native builds want a named size. The containers block
       // cannot set instance_type under durable_object scheduling.
       containerOptions: { name: "app", instance: "standard-2" },

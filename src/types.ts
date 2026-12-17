@@ -1,5 +1,7 @@
 import type { WorkspaceEgressPolicy } from "@cloudflare/computer/backends/worker-shell";
 
+import type { PackageBucket } from "./node/r2.js";
+
 /**
  * One Worker Loader module group. The same shape
  * `@cloudflare/computer` uses for `WorkerShellBackend`'s `commands`.
@@ -100,6 +102,8 @@ export interface CommandCustomization {
     jq?: ShellModuleGroup | false;
     python?: ShellModuleGroup | false;
     gh?: ShellModuleGroup | false;
+    /** `false` drops `npm`, `npx`, and `node` together. */
+    node?: ShellModuleGroup | false;
   };
 }
 
@@ -197,6 +201,16 @@ export interface CreateMjolnirOptions {
   egress?: WorkspaceEgressPolicy;
   /** `gh` wasm location. Enabled by default; pass `false` to turn it off. */
   gh?: GhOptions;
+  /**
+   * Shared R2 bucket for the npm package cache. Required when `npm` / `node`
+   * stay on the worker. Pass `node: false` to leave them on the container.
+   */
+  packages?: PackageBucket;
+  /**
+   * Worker-side `npm ci`, `npm run`, `npx`, and `node`. Enabled when
+   * `packages` is set. `false` sends those commands to the container.
+   */
+  node?: false | { registry?: string };
   commands?: CommandCustomization;
   /**
    * Extra `WorkerShellBackend` options. `loader`, `workspace`, `ctx`,

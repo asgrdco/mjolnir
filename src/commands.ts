@@ -78,6 +78,8 @@ export interface WorkerFeatureSelection {
   jq: boolean;
   python: boolean;
   gh: boolean;
+  /** `npm`, `npx`, and `node` are one feature. */
+  node: boolean;
 }
 
 export function selectFeatures(commands: CommandCustomization | undefined): WorkerFeatureSelection {
@@ -88,6 +90,8 @@ export function selectFeatures(commands: CommandCustomization | undefined): Work
     jq: override.jq !== false && !removed.has("jq"),
     python: override.python !== false && !removed.has("python") && !removed.has("python3"),
     gh: override.gh !== false && !removed.has("gh"),
+    node:
+      override.node !== false && !removed.has("node") && !removed.has("npm") && !removed.has("npx"),
   };
 }
 
@@ -110,6 +114,11 @@ export function buildWorkerCommands(commands?: CommandCustomization): Set<string
     names.add("python3");
   }
   if (features.gh) names.add("gh");
+  if (features.node) {
+    names.add("node");
+    names.add("npm");
+    names.add("npx");
+  }
 
   for (const name of commands?.remove ?? []) names.delete(name);
   for (const name of commands?.worker ?? []) names.add(name);

@@ -1,6 +1,11 @@
 import { buildWorkerCommands, selectFeatures } from "./commands.js";
 import { DEFAULT_CONTAINER_IDLE_TIMEOUT_MS } from "./container-keeper.js";
 import { ghShellModuleGroup } from "./gh/shell.js";
+import { MOUNT_PATH } from "./node/limits.js";
+import { createManifestHolder, type ManifestHolder } from "./node/manifest.js";
+import { nodeShellModuleGroup } from "./node/modules.js";
+import { createPackageMount } from "./node/package-mount.js";
+import { defaultRegistry } from "./node/registry.js";
 import type {
   ContainerBackendPassthrough,
   CreateMjolnirOptions,
@@ -40,6 +45,11 @@ export interface MjolnirPlan {
     egress: CreateMjolnirOptions["egress"];
   };
   workspace: Record<string, unknown>;
+  node: {
+    enabled: boolean;
+    registry: string;
+    holder: ManifestHolder;
+  };
 }
 
 function readGh(gh: GhOptions | undefined): {
@@ -59,6 +69,10 @@ function moduleOverride(
   return fallback;
 }
 
+const NODE_PACKAGES_ERROR =
+  "mjolnir: packages (an R2 bucket) is required for worker-side npm and node. " +
+  "Bind the bucket in wrangler and pass it as packages, or pass node: false to run npm on the container.";
+
 const GH_URL_ERROR =
   "mjolnir: gh.wasmURL is required. Build bin/gh.wasm with ./wasm/build.sh in " +
   "https://github.com/asgrdco/gh-cli (Go 1.27.5) and host it where the Dynamic Worker " +
@@ -73,6 +87,16 @@ export function assembleMjolnir(options: CreateMjolnirOptions, modules: DefaultS
   const features = selectFeatures(options.commands);
   const gh = readGh(options.gh);
   const ghEnabled = features.gh && gh.enabled;
+  const nodeEnabled = features.node && options.node !== false;
+  if (nodeEnabled && !options.packages) throw new Error(NODE_PACKAGES_ERROR);
+  const registry = options.node ? (options.node.registry ?? defaultRegistry()) : defaultRegistry();
+  const holder = createManifestHolder();
+  const removed = [
+    ...(options.commands?.remove ?? []),
+    ...(ghEnabled ? [] : ["gh"]),
+    ...(nodeEnabled ? [] : ["npm", "npx", "node"]),
+  ];
+  const workerCommands = buildWorkerCommands({ ...options.commands, remove: removed });
   const override = options.commands?.override ?? {};
   const groups: ShellModuleGroup[] = [];
 
@@ -90,6 +114,7 @@ export function assembleMjolnir(options: CreateMjolnirOptions, modules: DefaultS
         wasmURL,
         wasmExecSource: gh.wasmExecSource,
         includeGh: true,
+        node: nodeEnabled ? { registry, workerCommands: [...workerCommands] } : undefined,
       }),
     );
   } else {
@@ -97,9 +122,12 @@ export function assembleMjolnir(options: CreateMjolnirOptions, modules: DefaultS
       ghShellModuleGroup(modules.core, {
         wasmURL: "https://example.invalid/gh.wasm",
         includeGh: false,
+        node: nodeEnabled ? { registry, workerCommands: [...workerCommands] } : undefined,
       }),
     );
   }
+
+  if (nodeEnabled) groups.push(nodeShellModuleGroup());
 
   for (const group of options.commands?.add ?? []) groups.push(group);
 
@@ -110,10 +138,6 @@ export function assembleMjolnir(options: CreateMjolnirOptions, modules: DefaultS
   }
 
   const egress = options.egress ?? { mode: "direct" as const };
-  const workerCommands = buildWorkerCommands({
-    ...options.commands,
-    remove: ghEnabled ? options.commands?.remove : [...(options.commands?.remove ?? []), "gh"],
-  });
 
   return {
     workerCommands,
@@ -142,6 +166,19 @@ export function assembleMjolnir(options: CreateMjolnirOptions, modules: DefaultS
     workspace: {
       ...options.workspace,
       storage: options.storage,
+      mounts: {
+        ...(nodeEnabled && options.packages
+          ? {
+              [MOUNT_PATH]: createPackageMount({
+                bucket: options.packages,
+                storage: options.storage,
+                holder,
+              }),
+            }
+          : {}),
+        ...((options.workspace?.mounts as Record<string, unknown> | undefined) ?? {}),
+      },
     },
+    node: { enabled: nodeEnabled, registry, holder },
   };
 }
