@@ -2,9 +2,10 @@
 # @cloudflare/computer's ContainerBackend talks to. The tag tracks the
 # @cloudflare/computer version in package.json.
 #
-# Binaries here are what the worker shell does not run itself: npm, a
-# system python, and anything else you add. git, curl, and jq are also
-# installed so a command that was routed here still has them.
+# Node stays on the image for scripts the worker routes back to the
+# container (a package.json script that is not `node` or a cached bin,
+# or an exec forced onto the container). git, curl, jq, and python are
+# here too, so a command that was routed here still has them.
 
 FROM ghcr.io/cloudflare/computer-computerd-linux-x64:0.11.5 AS computerd
 

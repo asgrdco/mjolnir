@@ -30,33 +30,44 @@ describe("decideBackend", () => {
   });
 
   it("sends the whole script to the container when any command is unsupported", () => {
-    const decision = target("echo hi > /workspace/out.txt && npm test");
+    const decision = target("echo hi > /workspace/out.txt && make test");
     expect(decision).toMatchObject({
       target: "container",
       backend: "container-shell",
       reason: "unsupported-command",
-      unsupported: ["npm"],
+      unsupported: ["make"],
     });
-    expect(target("cat file | npm test").target).toBe("container");
-    expect(target("ls | grep x || npm run build").unsupported).toEqual(["npm"]);
-    expect(target("(echo hi; node server.js)").unsupported).toEqual(["node"]);
+    expect(target("cat file | make test").target).toBe("container");
+    expect(target("ls | grep x || cargo build").unsupported).toEqual(["cargo"]);
+    expect(target("(echo hi; make server)").unsupported).toEqual(["make"]);
+  });
+
+  it("keeps npm, npx, and node on the worker, including a script that only uses them", () => {
+    expect(target("npm ci").target).toBe("worker");
+    expect(target("npm test").target).toBe("worker");
+    expect(target("npx eslint src").target).toBe("worker");
+    expect(target("node server.js").target).toBe("worker");
+    expect(target("echo hi > /workspace/out.txt && npm test").target).toBe("worker");
+    expect(target("(echo hi; node server.js)").target).toBe("worker");
   });
 
   it("looks through wrappers and literal bash -c / eval scripts", () => {
-    expect(target("command -v npm").unsupported).toEqual(["npm"]);
-    expect(target("exec npm test").unsupported).toEqual(["npm"]);
-    expect(target("env -u FOO BAR=1 npm test").unsupported).toEqual(["npm"]);
-    expect(target("timeout -k 1 2s npm test").unsupported).toEqual(["npm"]);
-    expect(target("xargs -n 1 npm").unsupported).toEqual(["npm"]);
-    expect(target("bash -lc 'npm test'").unsupported).toEqual(["npm"]);
-    expect(target('eval "echo hi && npm test"').unsupported).toEqual(["npm"]);
+    expect(target("command -v make").unsupported).toEqual(["make"]);
+    expect(target("exec make test").unsupported).toEqual(["make"]);
+    expect(target("env -u FOO BAR=1 make test").unsupported).toEqual(["make"]);
+    expect(target("timeout -k 1 2s make test").unsupported).toEqual(["make"]);
+    expect(target("xargs -n 1 make").unsupported).toEqual(["make"]);
+    expect(target("bash -lc 'make test'").unsupported).toEqual(["make"]);
+    expect(target('eval "echo hi && make test"').unsupported).toEqual(["make"]);
     expect(target("xargs echo hello").target).toBe("worker");
     expect(target("bash -c 'echo hi | jq .'").target).toBe("worker");
-    expect(target("time npm test").unsupported).toEqual(["npm"]);
+    expect(target("bash -c 'npm test'").target).toBe("worker");
+    expect(target("time make test").unsupported).toEqual(["make"]);
+    expect(target("time npm test").target).toBe("worker");
   });
 
   it("sends dynamic command words and opaque scripts to the container", () => {
-    expect(target("cmd=npm; $cmd install").reason).toBe("dynamic-command");
+    expect(target("cmd=make; $cmd install").reason).toBe("dynamic-command");
     expect(target("bash script.sh").reason).toBe("dynamic-command");
     expect(target("source ./script.sh").reason).toBe("dynamic-command");
     expect(target(". ./script.sh").reason).toBe("dynamic-command");

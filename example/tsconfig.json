@@ -8,7 +8,7 @@
     "noEmit": true,
     "skipLibCheck": true,
     "baseUrl": ".",
-    "types": ["@cloudflare/workers-types"],
+    "types": ["node", "@cloudflare/workers-types"],
     "paths": {
       "@asgrd/mjolnir": ["../src/index.ts"]
     }

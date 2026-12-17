@@ -25,6 +25,12 @@ export interface GhShellOptions {
    * commands) but it does not register `gh`.
    */
   includeGh?: boolean;
+  /**
+   * When set, `npm`, `npx`, and `node` are registered beside `gh`.
+   * `workerCommands` is the router's set, embedded so `npm run` can tell
+   * a bin from a command that has to fall through to the container.
+   */
+  node?: { registry: string; workerCommands: readonly string[]; backend: "snapshot" | "quickjs" };
 }
 
 /**
@@ -63,28 +69,32 @@ export function extraCommands() {
 }
 `;
 
+  const nodeImport = options.node ? `import { nodeCommands } from "./node-commands.js";\n` : "";
+  const nodeSpread = options.node
+    ? `...nodeCommands(this.env, ${JSON.stringify(options.node.workerCommands)}, ${JSON.stringify(options.node.registry)}, ${JSON.stringify(options.node.backend)}),`
+    : "";
   const shell = includeGh
     ? `
 import "./gh-wasm-exec.js";
 import { ShellWorker as BaseShellWorker } from "./shell-base.js";
 import { ghCommand } from "./gh-bootstrap.js";
 import { extraCommands as userExtra } from "./mjolnir-user-commands.js";
-
+${nodeImport}
 export class ShellWorker extends BaseShellWorker {
-  extraCommands() {
+  extraCommands(ws) {
     const extra = userExtra();
-    return [ghCommand(), ...(Array.isArray(extra) ? extra : [])];
+    return [ghCommand(), ${nodeSpread} ...(Array.isArray(extra) ? extra : [])];
   }
 }
 `
     : `
 import { ShellWorker as BaseShellWorker } from "./shell-base.js";
 import { extraCommands as userExtra } from "./mjolnir-user-commands.js";
-
+${nodeImport}
 export class ShellWorker extends BaseShellWorker {
-  extraCommands() {
+  extraCommands(ws) {
     const extra = userExtra();
-    return Array.isArray(extra) ? extra : [];
+    return [${nodeSpread} ...(Array.isArray(extra) ? extra : [])];
   }
 }
 `;

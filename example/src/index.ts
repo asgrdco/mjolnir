@@ -15,7 +15,9 @@ import { createMjolnir, type Mjolnir } from "@asgrd/mjolnir";
 export { WorkspaceProxy, WorkspaceServiceProxy };
 
 interface Env {
-  LOADER: unknown;
+  LOADER: WorkerLoader;
+  /** Shared R2 package cache. See the README for the key layout. */
+  PACKAGES: R2Bucket;
   MjolnirAgent: DurableObjectNamespace;
   GH_TOKEN?: string;
   GITHUB_TOKEN?: string;
@@ -39,6 +41,7 @@ class MjolnirBase extends withWorkspaceContainer(class extends DurableObject<Env
       getWorkspace: () => getWorkspace(this as never),
       env: token ? { GH_TOKEN: token } : undefined,
       gh: { wasmURL: env.GH_WASM_URL },
+      packages: env.PACKAGES,
       // npm and native builds want a named size. The containers block
       // cannot set instance_type under durable_object scheduling.
       containerOptions: { name: "app", instance: "standard-2" },
@@ -55,6 +58,7 @@ export class MjolnirAgent extends withWorkspace(MjolnirBase, (self) => {
 
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    if (url.hostname === "mjolnir-quickjs-host") return this.mjolnir.handleFetch(request);
     if (url.pathname === "/api") return this.mjolnir.handleFetch(request);
     if (request.method === "POST" && url.pathname === "/exec") {
       const body = (await request.json()) as { command?: string };
@@ -81,6 +85,13 @@ export class MjolnirAgent extends withWorkspace(MjolnirBase, (self) => {
 export default {
   async fetch(request, env): Promise<Response> {
     const url = new URL(request.url);
+    // QuickJS sync fs calls come back through this worker, then to the object
+    // named by `id`. The dynamic worker's outbound is this default export.
+    if (url.hostname === "mjolnir-quickjs-host") {
+      const raw = url.searchParams.get("id");
+      if (!raw) return new Response("missing id", { status: 400 });
+      return env.MjolnirAgent.get(env.MjolnirAgent.idFromString(raw)).fetch(request);
+    }
     const name = url.searchParams.get("session") ?? "default";
     const id = env.MjolnirAgent.idFromName(name);
     return env.MjolnirAgent.get(id).fetch(request);

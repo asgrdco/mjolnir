@@ -1,7 +1,7 @@
 {
   "name": "@asgrd/mjolnir",
   "version": "0.1.0",
-  "description": "A Cloudflare Computer workspace that runs on a Dynamic Worker, with gh, and a container fallback for everything just-bash cannot run.",
+  "description": "A Cloudflare Computer workspace that runs on a Dynamic Worker, with gh, npm, and node, and a container fallback for everything the worker shell cannot run.",
   "license": "MIT",
   "type": "module",
   "sideEffects": false,
@@ -17,10 +17,10 @@
     "LICENSE"
   ],
   "scripts": {
-    "emit": "node scripts/emit-gh-runtime.mjs",
-    "build": "node scripts/emit-gh-runtime.mjs && tsup",
-    "typecheck": "tsc --noEmit && tsc -p example/tsconfig.json --noEmit",
-    "test": "vitest run",
+    "emit": "node scripts/emit-gh-runtime.mjs && node scripts/bundle-node.mjs",
+    "build": "node scripts/emit-gh-runtime.mjs && node scripts/bundle-node.mjs && tsup",
+    "typecheck": "node scripts/bundle-node.mjs && tsc --noEmit && tsc -p example/tsconfig.json --noEmit",
+    "test": "node scripts/bundle-node.mjs && vitest run",
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
@@ -34,11 +34,18 @@
   "devDependencies": {
     "@cloudflare/computer": "0.11.5",
     "@cloudflare/workers-types": "^4.20260616.1",
+    "@jitl/quickjs-wasmfile-release-asyncify": "^0.32.0",
+    "@jitl/quickjs-wasmfile-release-sync": "^0.32.0",
     "@types/node": "^22.15.0",
     "ai": "^7.1.7",
+    "esbuild": "^0.25.12",
+    "quickjs-emscripten": "^0.32.0",
+    "quickjs-emscripten-core": "^0.32.0",
     "tsup": "^8.5.0",
     "typescript": "^5.9.3",
     "vitest": "^3.2.4",
+    "wabt": "^1.0.36",
+    "wrangler": "^4.54.0",
     "zod": "^4.1.0"
   },
   "repository": {

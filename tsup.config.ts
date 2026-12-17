@@ -8,5 +8,5 @@ export default defineConfig({
   sourcemap: true,
   target: "es2022",
   platform: "neutral",
-  external: [/^@cloudflare\/computer($|\/)/, "just-bash", "ai", "zod"],
+  external: [/^@cloudflare\/computer($|\/)/, "cloudflare:workers", "just-bash", "ai", "zod"],
 });
