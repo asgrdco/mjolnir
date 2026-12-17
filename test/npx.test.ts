@@ -48,6 +48,7 @@ function binding(bucket: ReturnType<typeof memoryBucket>, shells: string[]): Mjo
       return { stdout: "", stderr: "", exitCode: 0 };
     },
     setManifest: async () => undefined,
+    runQuickJs: async () => { throw new Error("snapshot test"); },
     async runNode(request) {
       const launcher = request.modules["run.js"] ?? "";
       const modules: Record<string, ModuleFn> = {};

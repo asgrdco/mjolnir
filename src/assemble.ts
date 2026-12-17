@@ -1,7 +1,7 @@
 import { buildWorkerCommands, selectFeatures } from "./commands.js";
 import { DEFAULT_CONTAINER_IDLE_TIMEOUT_MS } from "./container-keeper.js";
 import { ghShellModuleGroup } from "./gh/shell.js";
-import { MOUNT_PATH } from "./node/limits.js";
+import { DEFAULT_NODE_BACKEND, MOUNT_PATH, type NodeFsBackend } from "./node/limits.js";
 import { createManifestHolder, type ManifestHolder } from "./node/manifest.js";
 import { nodeShellModuleGroup } from "./node/modules.js";
 import { createPackageMount } from "./node/package-mount.js";
@@ -49,6 +49,7 @@ export interface MjolnirPlan {
     enabled: boolean;
     registry: string;
     holder: ManifestHolder;
+    backend: NodeFsBackend;
   };
 }
 
@@ -90,6 +91,7 @@ export function assembleMjolnir(options: CreateMjolnirOptions, modules: DefaultS
   const nodeEnabled = features.node && options.node !== false;
   if (nodeEnabled && !options.packages) throw new Error(NODE_PACKAGES_ERROR);
   const registry = options.node ? (options.node.registry ?? defaultRegistry()) : defaultRegistry();
+  const nodeBackend: NodeFsBackend = options.node ? (options.node.backend ?? DEFAULT_NODE_BACKEND) : DEFAULT_NODE_BACKEND;
   const holder = createManifestHolder();
   const removed = [
     ...(options.commands?.remove ?? []),
@@ -114,7 +116,7 @@ export function assembleMjolnir(options: CreateMjolnirOptions, modules: DefaultS
         wasmURL,
         wasmExecSource: gh.wasmExecSource,
         includeGh: true,
-        node: nodeEnabled ? { registry, workerCommands: [...workerCommands] } : undefined,
+        node: nodeEnabled ? { registry, workerCommands: [...workerCommands], backend: nodeBackend } : undefined,
       }),
     );
   } else {
@@ -122,7 +124,7 @@ export function assembleMjolnir(options: CreateMjolnirOptions, modules: DefaultS
       ghShellModuleGroup(modules.core, {
         wasmURL: "https://example.invalid/gh.wasm",
         includeGh: false,
-        node: nodeEnabled ? { registry, workerCommands: [...workerCommands] } : undefined,
+        node: nodeEnabled ? { registry, workerCommands: [...workerCommands], backend: nodeBackend } : undefined,
       }),
     );
   }
@@ -179,6 +181,6 @@ export function assembleMjolnir(options: CreateMjolnirOptions, modules: DefaultS
         ...((options.workspace?.mounts as Record<string, unknown> | undefined) ?? {}),
       },
     },
-    node: { enabled: nodeEnabled, registry, holder },
+    node: { enabled: nodeEnabled, registry, holder, backend: nodeBackend },
   };
 }

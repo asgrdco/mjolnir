@@ -30,7 +30,7 @@ export interface GhShellOptions {
    * `workerCommands` is the router's set, embedded so `npm run` can tell
    * a bin from a command that has to fall through to the container.
    */
-  node?: { registry: string; workerCommands: readonly string[] };
+  node?: { registry: string; workerCommands: readonly string[]; backend: "snapshot" | "quickjs" };
 }
 
 /**
@@ -71,7 +71,7 @@ export function extraCommands() {
 
   const nodeImport = options.node ? `import { nodeCommands } from "./node-commands.js";\n` : "";
   const nodeSpread = options.node
-    ? `...nodeCommands(this.env, ${JSON.stringify(options.node.workerCommands)}, ${JSON.stringify(options.node.registry)}),`
+    ? `...nodeCommands(this.env, ${JSON.stringify(options.node.workerCommands)}, ${JSON.stringify(options.node.registry)}, ${JSON.stringify(options.node.backend)}),`
     : "";
   const shell = includeGh
     ? `

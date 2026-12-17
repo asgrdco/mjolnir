@@ -73,19 +73,21 @@ export function createMjolnir(options: CreateMjolnirOptions): Mjolnir {
       throw new Error("mjolnir router is not ready");
     },
   };
-  const loader = plan.node.enabled
-    ? wrapShellLoader(plan.shell.loader as WorkerShellLoader, () => {
-        return new MjolnirRouter({
-          workerCommands: plan.workerCommands,
-          workerBackendId: plan.workerBackendId,
-          containerBackendId: plan.containerBackendId,
-          exec: (command, options) => calls.exec(command, options),
-          loader: options.loader as ConstructorParameters<typeof MjolnirRouter>[0]["loader"],
-          holder: plan.node.holder,
-          storage: options.storage,
-          egress: plan.shell.egress as ConstructorParameters<typeof MjolnirRouter>[0]["egress"],
-        });
-      }, options.packages)
+  const nodeRouter = plan.node.enabled
+    ? new MjolnirRouter({
+        workerCommands: plan.workerCommands,
+        workerBackendId: plan.workerBackendId,
+        containerBackendId: plan.containerBackendId,
+        exec: (command, options) => calls.exec(command, options),
+        loader: options.loader as ConstructorParameters<typeof MjolnirRouter>[0]["loader"],
+        holder: plan.node.holder,
+        storage: options.storage,
+        egress: plan.shell.egress as ConstructorParameters<typeof MjolnirRouter>[0]["egress"],
+        durableObjectId: options.host.id,
+      })
+    : undefined;
+  const loader = nodeRouter
+    ? wrapShellLoader(plan.shell.loader as WorkerShellLoader, nodeRouter, options.packages)
     : (plan.shell.loader as WorkerShellLoader);
   const shell = new WorkerShellBackend({
     loader,
@@ -160,6 +162,10 @@ export function createMjolnir(options: CreateMjolnirOptions): Mjolnir {
       return bashTools(this, toolOptions);
     },
     handleFetch(request) {
+      if (new URL(request.url).hostname === "mjolnir-quickjs-host") {
+        if (!nodeRouter) return Promise.resolve(new Response("node is disabled", { status: 404 }));
+        return nodeRouter.hostFetch(request);
+      }
       return containerBackend.handleFetch(request);
     },
     onContainerAlarm() {
@@ -172,7 +178,7 @@ export function createMjolnir(options: CreateMjolnirOptions): Mjolnir {
 
 function wrapShellLoader(
   loader: WorkerShellLoader,
-  router: () => MjolnirRouter,
+  router: MjolnirRouter,
   packages: CreateMjolnirOptions["packages"],
 ): WorkerShellLoader {
   return {
@@ -183,7 +189,7 @@ function wrapShellLoader(
           ...code,
           env: {
             ...(code.env ?? {}),
-            MJOLNIR: router(),
+            MJOLNIR: router,
             PACKAGES: packages,
           },
         };

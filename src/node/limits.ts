@@ -23,3 +23,21 @@ export const MOUNT_PATH = "/workspace/node_modules";
 export const MANIFEST_STORAGE_KEY = "mjolnir:node-mount";
 
 export const MANIFEST_FILENAME = ".mjolnir/node-mount.json";
+
+/**
+ * Worker Loader id for the QuickJS node isolate. `get` with a constant id
+ * reuses the isolate and the wasm module cached on its global. Eviction
+ * drops that cache; the next command instantiates again. Filesystem state
+ * is not stored there.
+ */
+export const QUICKJS_WORKER_ID = "mjolnir-quickjs-node";
+
+export type NodeFsBackend = "snapshot" | "quickjs";
+
+/**
+ * Snapshot is the default. On a warm in-process run it is about 4× a small
+ * script, 6× a 40-file read/write loop, and 7× a 40-module require chain
+ * compared with QuickJS. `quickjs` is the live filesystem: sync reads see
+ * writes made while the process is running.
+ */
+export const DEFAULT_NODE_BACKEND: NodeFsBackend = "snapshot";

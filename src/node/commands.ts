@@ -12,6 +12,9 @@ import { parseIntegrity } from "./integrity.js";
 import { ensurePackage, parseSpec, type FetchLike } from "./registry.js";
 import { readPackageFile } from "./r2.js";
 import { buildLauncher } from "./launcher.js";
+import { createLiveFs, type LiveResponse } from "./live-fs.js";
+import { DEFAULT_NODE_BACKEND, type NodeFsBackend } from "./limits.js";
+import type { QuickJsRunInput, QuickJsRunResult } from "./quickjs-run.js";
 import type { RunInput, RunResult } from "./runtime.js";
 import { buildSnapshot, createReader } from "./snapshot.js";
 
@@ -40,6 +43,7 @@ export interface MjolnirNodeBinding {
   }>;
   exec(command: string, options: { cwd?: string; env?: Record<string, string>; backend?: string }): Promise<CommandResult>;
   runNode(request: { modules: Record<string, string>; input: RunInput; bridge?: unknown }): Promise<RunResult>;
+  runQuickJs(request: { input: QuickJsRunInput; bridge: unknown }): Promise<QuickJsRunResult>;
   setManifest(manifest: MountManifest): Promise<void>;
 }
 
@@ -49,6 +53,8 @@ export interface NodeDeps {
   runnerSource: string;
   fetch?: FetchLike;
   workerCommands: ReadonlySet<string>;
+  /** `snapshot` compiles the script for V8. `quickjs` runs it with live sync fs. */
+  backend?: NodeFsBackend;
 }
 
 const NPM_HELP = `usage: npm ci
@@ -194,6 +200,28 @@ interface NodeLaunch {
 
 async function runNode(ctx: CommandCtx, deps: NodeDeps, launch: NodeLaunch): Promise<CommandResult> {
   const manifest = mergeManifest(await findManifest(ctx.fs, ctx.cwd), launch.extraManifest);
+  if ((deps.backend ?? DEFAULT_NODE_BACKEND) === "quickjs") {
+    const live = createLiveFs({
+      fs: ctx.fs,
+      bucket: deps.env.PACKAGES,
+      manifest,
+      shell: async (command, env) => {
+        const result = await routeCommand(command, ctx, deps, env);
+        return result;
+      },
+    });
+    const bridge = new QuickJsBridge(live);
+    return deps.env.MJOLNIR.runQuickJs({
+      input: {
+        filename: launch.filename,
+        source: launch.source,
+        cwd: ctx.cwd,
+        argv: launch.argv,
+        env: withBinPath(envRecord(ctx.env), manifest, ctx.cwd),
+      },
+      bridge,
+    });
+  }
   const reader = createReader(ctx.fs, deps.env.PACKAGES, manifest);
   const graph = await bundleGraph(reader, { filename: launch.filename, source: launch.source });
   const snapshot = await buildSnapshot(ctx.fs, deps.env.PACKAGES, manifest, ctx.cwd);
@@ -223,6 +251,16 @@ async function runNode(ctx: CommandCtx, deps: NodeDeps, launch: NodeLaunch): Pro
   const result = await deps.env.MJOLNIR.runNode({ modules, input, bridge });
   await applyOps(ctx.fs, result.ops);
   return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
+}
+
+class QuickJsBridge extends RpcTarget {
+  constructor(private readonly live: { call(op: string, payload: Record<string, unknown>): Promise<LiveResponse> }) {
+    super();
+  }
+
+  call(op: string, payload: Record<string, unknown>): Promise<LiveResponse> {
+    return this.live.call(op, payload);
+  }
 }
 
 class NodeBridge extends RpcTarget {
