@@ -48,7 +48,6 @@ function binding(bucket: ReturnType<typeof memoryBucket>, shells: string[]): Mjo
       return { stdout: "", stderr: "", exitCode: 0 };
     },
     setManifest: async () => undefined,
-    runQuickJs: async () => { throw new Error("snapshot test"); },
     async runNode(request) {
       const launcher = request.modules["run.js"] ?? "";
       const modules: Record<string, ModuleFn> = {};
@@ -58,13 +57,7 @@ function binding(bucket: ReturnType<typeof memoryBucket>, shells: string[]): Mjo
         if (source) modules[id] = compile(source);
       }
       return runWithModules(request.input, modules, {
-        readFile: async (path) => {
-          const { readPackageFile } = await import("../src/node/r2.js");
-          const { resolveMount } = await import("../src/node/mount.js");
-          const hit = resolveMount(request.input.extraManifest ? { version: 1, roots: [] } : { version: 1, roots: [] }, path);
-          void hit;
-          return null;
-        },
+        call: async () => ({ error: "ENOSYS", message: "npx test has no filesystem" }),
         shell: async (command) => {
           shells.push(command);
           return { stdout: "shell\n", stderr: "", exitCode: 0 };

@@ -1,22 +1,20 @@
 import { RpcTarget } from "cloudflare:workers";
 
-import { applyOps } from "./apply.js";
-import { bundleGraph } from "./bundle.js";
+import { bundleGraph, GraphFallback } from "./bundle.js";
+import { dispatchWorkerCli } from "./cli-handlers.js";
 import type { HostFs } from "./host-fs.js";
 import { NPM_VERSION, NODE_VERSION } from "./limits.js";
+import { createLiveFs } from "./live-fs.js";
 import { emptyManifest, manifestFilePath, type MountManifest } from "./manifest.js";
 import { npmCi } from "./npm-ci.js";
 import { npmLifecycleEnv, routeScript, scriptHeader, type BinScript } from "./npm-run.js";
-import { normalizeAbs, posix } from "./paths.js";
+import { normalizeAbs, posix, quoteSh } from "./paths.js";
 import { parseIntegrity } from "./integrity.js";
 import { ensurePackage, parseSpec, type FetchLike } from "./registry.js";
 import { readPackageFile } from "./r2.js";
 import { buildLauncher } from "./launcher.js";
-import { createLiveFs, type LiveResponse } from "./live-fs.js";
-import { DEFAULT_NODE_BACKEND, type NodeFsBackend } from "./limits.js";
-import type { QuickJsRunInput, QuickJsRunResult } from "./quickjs-run.js";
+import { createReader } from "./reader.js";
 import type { RunInput, RunResult } from "./runtime.js";
-import { buildSnapshot, createReader } from "./snapshot.js";
 
 export interface CommandResult {
   stdout: string;
@@ -43,7 +41,6 @@ export interface MjolnirNodeBinding {
   }>;
   exec(command: string, options: { cwd?: string; env?: Record<string, string>; backend?: string }): Promise<CommandResult>;
   runNode(request: { modules: Record<string, string>; input: RunInput; bridge?: unknown }): Promise<RunResult>;
-  runQuickJs(request: { input: QuickJsRunInput; bridge: unknown }): Promise<QuickJsRunResult>;
   setManifest(manifest: MountManifest): Promise<void>;
 }
 
@@ -53,8 +50,6 @@ export interface NodeDeps {
   runnerSource: string;
   fetch?: FetchLike;
   workerCommands: ReadonlySet<string>;
-  /** `snapshot` compiles the script for V8. `quickjs` runs it with live sync fs. */
-  backend?: NodeFsBackend;
 }
 
 const NPM_HELP = `usage: npm ci
@@ -75,8 +70,10 @@ usage: node -e <code>
        node <script.js> [args]
        node -   (read the script from stdin)
 
-Scripts are compiled as Dynamic Worker modules. fs reads and writes the
-workspace. Paths inside the package mount are read-only (EROFS).
+Scripts are compiled as Dynamic Worker modules. fs/promises reads and writes
+the workspace live. A script that imports fs, or uses a dynamic require or
+import, runs on the container. Paths inside the package mount are read-only
+(EROFS).
 `;
 
 export async function npmCommand(args: string[], ctx: CommandCtx, deps: NodeDeps): Promise<CommandResult> {
@@ -117,6 +114,8 @@ export async function npxCommand(args: string[], ctx: CommandCtx, deps: NodeDeps
     const parsed = spec.includes("/") || spec.startsWith("@") ? parseSpec(spec) : { name: spec, version: "" };
     const local = bins.get(parsed.version ? "" : spec);
     if (local && !parsed.version) {
+      const handled = await dispatchWorkerCli({ bin: spec, args: rest, scriptPath: local.path }, ctx, deps);
+      if (handled) return handled;
       return execBin(ctx, deps, local, rest);
     }
     if (noInstall) return fail(`npx: ${spec} is not installed and --no-install was set\n`);
@@ -127,10 +126,13 @@ export async function npxCommand(args: string[], ctx: CommandCtx, deps: NodeDeps
     if (!binPath) return fail(`npx: ${parsed.name}@${cached.version} has no bin\n`);
     const folder = parseIntegrity(cached.integrity).hex;
     const script = posix.join("/mjolnir/packages", folder, binPath);
+    const handled = await dispatchWorkerCli({ bin: binName, args: rest, scriptPath: script }, ctx, deps);
+    if (handled) return handled;
     return runNode(ctx, deps, {
       filename: script,
       source: await readCached(deps, cached.integrity, binPath),
       argv: ["node", script, ...rest],
+      fallbackCommand: ["npx", spec, ...rest].map(quoteSh).join(" "),
       extraManifest: {
         version: 1,
         roots: [
@@ -184,6 +186,7 @@ export async function nodeCommand(args: string[], ctx: CommandCtx, deps: NodeDep
       source,
       argv: ["node", ...parsed.argv],
       execArgv: parsed.execArgv,
+      fallbackCommand: ["node", ...args].map(quoteSh).join(" "),
     });
   } catch (error) {
     return fail(`node: ${error instanceof Error ? error.message : error}\n`);
@@ -196,35 +199,26 @@ interface NodeLaunch {
   argv: string[];
   execArgv?: string[];
   extraManifest?: MountManifest;
+  /** Command to run on the container if the graph needs sync `fs` or a dynamic specifier. */
+  fallbackCommand?: string;
 }
 
 async function runNode(ctx: CommandCtx, deps: NodeDeps, launch: NodeLaunch): Promise<CommandResult> {
   const manifest = mergeManifest(await findManifest(ctx.fs, ctx.cwd), launch.extraManifest);
-  if ((deps.backend ?? DEFAULT_NODE_BACKEND) === "quickjs") {
-    const live = createLiveFs({
-      fs: ctx.fs,
-      bucket: deps.env.PACKAGES,
-      manifest,
-      shell: async (command, env) => {
-        const result = await routeCommand(command, ctx, deps, env);
-        return result;
-      },
-    });
-    const bridge = new QuickJsBridge(live);
-    return deps.env.MJOLNIR.runQuickJs({
-      input: {
-        filename: launch.filename,
-        source: launch.source,
-        cwd: ctx.cwd,
-        argv: launch.argv,
-        env: withBinPath(envRecord(ctx.env), manifest, ctx.cwd),
-      },
-      bridge,
-    });
-  }
   const reader = createReader(ctx.fs, deps.env.PACKAGES, manifest);
-  const graph = await bundleGraph(reader, { filename: launch.filename, source: launch.source });
-  const snapshot = await buildSnapshot(ctx.fs, deps.env.PACKAGES, manifest, ctx.cwd);
+  let graph;
+  try {
+    graph = await bundleGraph(reader, { filename: launch.filename, source: launch.source });
+  } catch (error) {
+    if (error instanceof GraphFallback && launch.fallbackCommand) {
+      return deps.env.MJOLNIR.exec(launch.fallbackCommand, {
+        cwd: ctx.cwd,
+        env: envRecord(ctx.env),
+        backend: "container",
+      });
+    }
+    throw error;
+  }
   const files = graph.modules.map((mod, index) => ({
     moduleName: `u${index}.js`,
     id: mod.id,
@@ -244,40 +238,31 @@ async function runNode(ctx: CommandCtx, deps: NodeDeps, launch: NodeLaunch): Pro
     cwd: ctx.cwd,
     env: withBinPath(envRecord(ctx.env), manifest, ctx.cwd),
     stdin: stdinText(ctx.stdin),
-    snapshot: snapshot.nodes,
-    readonlyPrefixes: snapshot.readonlyPrefixes,
     resolutions: graph.resolutions,
   };
   const result = await deps.env.MJOLNIR.runNode({ modules, input, bridge });
-  await applyOps(ctx.fs, result.ops);
   return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
 }
 
-class QuickJsBridge extends RpcTarget {
-  constructor(private readonly live: { call(op: string, payload: Record<string, unknown>): Promise<LiveResponse> }) {
-    super();
-  }
-
-  call(op: string, payload: Record<string, unknown>): Promise<LiveResponse> {
-    return this.live.call(op, payload);
-  }
-}
-
 class NodeBridge extends RpcTarget {
+  private readonly live;
+
   constructor(
     private readonly ctx: CommandCtx,
     private readonly deps: NodeDeps,
-    private readonly manifest: MountManifest,
+    manifest: MountManifest,
   ) {
     super();
+    this.live = createLiveFs({
+      fs: ctx.fs,
+      bucket: deps.env.PACKAGES,
+      manifest,
+      shell: (command, env) => routeCommand(command, ctx, deps, env),
+    });
   }
 
-  async readFile(path: string): Promise<Uint8Array | null> {
-    return createReader(this.ctx.fs, this.deps.env.PACKAGES, this.manifest).read(path);
-  }
-
-  async shell(command: string, options: { cwd?: string; env?: Record<string, string> } = {}) {
-    return routeCommand(command, { ...this.ctx, cwd: options.cwd ?? this.ctx.cwd }, this.deps, options.env);
+  call(op: string, payload: Record<string, unknown>) {
+    return this.live.call(op, payload);
   }
 }
 
@@ -309,6 +294,16 @@ async function runNpmScript(ctx: CommandCtx, deps: NodeDeps, event: string, forw
   const body = forward.length ? `${script} ${forward.map((arg) => `'${arg.replaceAll("'", `'\\''`)}'`).join(" ")}` : script;
   const manifest = await findManifest(ctx.fs, ctx.cwd);
   const bins = await collectBins(ctx.fs, manifest, ctx.cwd);
+  const first = body.trim().split(/\s+/)[0] ?? "";
+  const claimed = bins.get(first);
+  if (claimed) {
+    const handled = await dispatchWorkerCli(
+      { bin: first, args: body.trim().split(/\s+/).slice(1), scriptPath: claimed.path },
+      ctx,
+      deps,
+    );
+    if (handled) return handled;
+  }
   const env = npmLifecycleEnv({
     base: envRecord(ctx.env),
     cwd: ctx.cwd,
@@ -355,7 +350,14 @@ async function routeCommand(command: string, ctx: CommandCtx, deps: NodeDeps, en
 async function execBin(ctx: CommandCtx, deps: NodeDeps, bin: BinScript, args: string[]): Promise<CommandResult> {
   const command = bin.kind === "shell" ? "sh" : "node";
   const line = [command, `'${bin.path.replaceAll("'", `'\\''`)}'`, ...args.map((arg) => `'${arg.replaceAll("'", `'\\''`)}'`)].join(" ");
-  if (!ctx.exec) return runNode(ctx, deps, { filename: bin.path, source: await ctx.fs.readFile(bin.path), argv: ["node", bin.path, ...args] });
+  if (!ctx.exec) {
+    return runNode(ctx, deps, {
+      filename: bin.path,
+      source: await ctx.fs.readFile(bin.path),
+      argv: ["node", bin.path, ...args],
+      fallbackCommand: line,
+    });
+  }
   return ctx.exec(line, { cwd: ctx.cwd, env: envRecord(ctx.env) });
 }
 

@@ -58,7 +58,7 @@ export class MjolnirAgent extends withWorkspace(MjolnirBase, (self) => {
 
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    if (url.hostname === "mjolnir-quickjs-host") return this.mjolnir.handleFetch(request);
+    if (url.hostname === "mjolnir-node-fs") return this.mjolnir.handleFetch(request);
     if (url.pathname === "/api") return this.mjolnir.handleFetch(request);
     if (request.method === "POST" && url.pathname === "/exec") {
       const body = (await request.json()) as { command?: string };
@@ -85,9 +85,9 @@ export class MjolnirAgent extends withWorkspace(MjolnirBase, (self) => {
 export default {
   async fetch(request, env): Promise<Response> {
     const url = new URL(request.url);
-    // QuickJS sync fs calls come back through this worker, then to the object
+    // node fs/promises calls come back through this worker, then to the object
     // named by `id`. The dynamic worker's outbound is this default export.
-    if (url.hostname === "mjolnir-quickjs-host") {
+    if (url.hostname === "mjolnir-node-fs") {
       const raw = url.searchParams.get("id");
       if (!raw) return new Response("missing id", { status: 400 });
       return env.MjolnirAgent.get(env.MjolnirAgent.idFromString(raw)).fetch(request);

@@ -1,4 +1,5 @@
 import type { HostFs } from "./host-fs.js";
+import { FS_MESSAGE_BYTES } from "./limits.js";
 import type { MountManifest } from "./manifest.js";
 import { readMountFile, resolveMount, statMount } from "./mount.js";
 import { normalizeAbs, posix } from "./paths.js";
@@ -8,6 +9,8 @@ export interface LiveResponse {
   error?: string;
   message?: string;
   dataBase64?: string;
+  bytesRead?: number;
+  size?: number;
   text?: string;
   stat?: { kind: "file" | "dir" | "symlink"; mode: number; size: number; mtimeMs: number };
   entries?: Array<{ name: string; kind: "file" | "dir" | "symlink" }>;
@@ -65,7 +68,7 @@ export function createLiveFs(options: {
         }
         switch (op) {
           case "read":
-            return await read(options, path);
+            return await read(options, path, payload);
           case "stat":
             return { stat: await statPath(options, path, payload.follow !== false) };
           case "lstat":
@@ -140,10 +143,21 @@ async function readonly(
   return hit.readonly;
 }
 
-async function read(options: Parameters<typeof createLiveFs>[0], path: string): Promise<LiveResponse> {
+async function read(
+  options: Parameters<typeof createLiveFs>[0],
+  path: string,
+  payload: Record<string, unknown>,
+): Promise<LiveResponse> {
   const data = await readBytes(options, path);
+  const ranged = payload.offset != null || payload.length != null;
+  if (!ranged && data.byteLength > FS_MESSAGE_BYTES) {
+    return err("ERR_FS_FILE_TOO_LARGE", `${path} is ${data.byteLength} bytes; open it and read a range`);
+  }
+  const offset = Math.max(0, Number(payload.offset ?? 0));
+  const length = payload.length == null ? data.byteLength - offset : Math.max(0, Number(payload.length));
+  const slice = data.subarray(offset, offset + length);
   if (options.afterRead) await options.afterRead(path);
-  return { dataBase64: Buffer.from(data).toString("base64") };
+  return { dataBase64: Buffer.from(slice).toString("base64"), bytesRead: slice.byteLength, size: data.byteLength };
 }
 
 async function readBytes(options: Parameters<typeof createLiveFs>[0], path: string): Promise<Uint8Array> {

@@ -108,7 +108,7 @@ const native = await mjolnir.exec("make test");
 | `egress` | `{ mode: "direct" }` | Used for both backends unless `shell.egress` or `containerOptions.egress` is set. `gh` and `curl` need a path to the network. |
 | `gh` | enabled | `{ wasmURL, wasmExecSource? }`, or `false`. |
 | `packages` | required for node | R2 bucket for the shared npm cache. |
-| `node` | enabled | `{ registry?, backend? }`. `backend` is `"snapshot"` (default) or `"quickjs"`. `false` leaves `npm` / `npx` / `node` on the container. |
+| `node` | enabled | `{ registry? }`, or `false` to leave `npm` / `npx` / `node` on the container. |
 | `gh.wasmExecSource` | Go 1.27.5 `wasm_exec.js` | Replace this when `gh.wasm` was built with a different Go. |
 | `commands` | the defaults below | `remove`, `worker`, `add`, `override`. |
 | `shell` | | `id`, `loaderId`, `compatibilityDate`, `compatibilityFlags`, `egress`. |
@@ -214,51 +214,35 @@ Wrangler:
 
 ### `node`
 
-`node -e`, `node -p`, `node script.js`, and `node -` run the script on a Dynamic Worker. `node.backend` chooses how.
+`node -e`, `node -p`, `node script.js`, and `node -` compile the script as its own Dynamic Worker module. Literal `require` / `import` edges are wrapped the same way, because Dynamic Workers reject `eval` and `new Function`. A graph past 60 MiB is refused before load: workerd's module limit is 64 MiB.
 
-`snapshot` (the default) compiles the script for V8. Literal `require` / `import` edges are wrapped as modules, because that worker rejects `eval` and `new Function`. The filesystem is a snapshot of up to 32 MiB. Sync reads see that snapshot. Writes are journaled and applied to the workspace when the process exits, so the next shell command and the next container sync see them. A graph past 60 MiB is refused before load: workerd's module limit is 64 MiB.
+Before the worker starts, the graph walk looks at the entry script and every local and `node_modules` file it reaches. If any of those files imports `fs` or `node:fs`, or uses a `require()` / `import()` whose argument is not a string literal, the command runs on the container instead. The worker is not started, so that fallback has no partial writes. `npm run` and `npx` reach the same check when they launch `node`.
 
-`quickjs` runs the same script in QuickJS (Asyncify wasm) inside one warm isolate, `loader.get("mjolnir-quickjs-node")`. Each sync `fs` call suspends the wasm stack, the host reads or writes the workspace, and the interpreter resumes. A sync read sees a write made by anything else while the process is running. Nothing is journaled. The package mount is still read-only (`EROFS`).
+`fs/promises` and `node:fs/promises` stay on the worker. Each call goes back to the durable object's workspace. A read sees a write made by anything else while the script is running. There is no snapshot and no write journal. A file larger than 1 MiB is read in ranges through `open` and `FileHandle.read`, so one call does not have to carry the whole file. Writes under `/workspace/node_modules` throw `EROFS`.
 
-```ts
-createMjolnir({
-  // ...
-  node: { backend: "quickjs" },
-});
-```
-
-On a warm in-process run, snapshot is the faster of the two: about 1.1 ms vs 4.7 ms for a one-file read, 2.1 ms vs 13 ms for 40 writes and reads, and 2.1 ms vs 15 ms for a chain of 40 `require`s. The first QuickJS command on a fresh isolate also pays to compile the 1 MiB wasm module. Use `quickjs` when a running script must observe the workspace changing under it. Use `snapshot` otherwise.
-
-QuickJS cannot pause a native call on its own. `JS_CallInternal` keeps the frame on the C stack and calls the host function as an ordinary C call, so the host has to return a value before the interpreter continues. Asyncify unwinds that whole wasm stack. JSPI (`WebAssembly.Suspending` / `WebAssembly.promising`) works in this workerd with compatibility date `2025-12-10` and `nodejs_compat`, and it does not need another compatibility flag, but the published QuickJS build is the Asyncify one. Wrapping that binary with JSPI is not possible; it would have to be recompiled. The Asyncify module is 1,027,523 bytes, about twice the 503,134-byte sync build.
-
-The warm isolate keeps the compiled wasm module and a counter of `run` calls. It does not keep the guest, the script, or the filesystem. Each command gets a new QuickJS context. Eviction drops the module; the next command compiles it again. Writes have already reached the workspace.
-
-The isolate's outbound is the worker's default `fetch`, not the durable object. This workerd segfaults if a dynamic worker's entrypoint is a class, and a durable-object stub cannot be used as `globalOutbound` (`getSubrequestChannel` is unimplemented). The worker entry forwards `https://mjolnir-quickjs-host/fs?id=<durable object id>` to that object, and the object calls `mjolnir.handleFetch`. Both hops are in the example.
-
-Inside either backend:
+The worker's outbound is the worker's default `fetch`. This workerd cannot use a durable-object stub as `globalOutbound`. The worker entry forwards `https://mjolnir-node-fs/fs?id=<durable object id>` to that object, and the object calls `mjolnir.handleFetch`. Both hops are in the example.
 
 | Surface | Behaviour |
 | --- | --- |
-| `fs`, `fs/promises` | Sync, callback, and promise forms, plus streams. `stat`, `lstat`, `readdir`, `mkdir`, `rm`, `rename`, `symlink`, `readlink`, `realpath`, `access`, `open` / `read` / `close`, `watch`. |
+| `fs/promises` | `readFile`, `writeFile`, `appendFile`, `mkdir`, `rm`, `rmdir`, `unlink`, `rename`, `copyFile`, `readdir`, `stat`, `lstat`, `access`, `readlink`, `symlink`, `chmod`, `realpath`, and `open` with ranged `read`. |
 | Package paths | Read-only. Mutations throw `EROFS`. |
 | `process` | `argv`, `execArgv`, `env`, `cwd` / `chdir`, `exit` / `exitCode`, `stdout` / `stderr` / `stdin`, `platform` `linux`, `arch` `x64`. |
 | `child_process` | `exec` goes back through the shell router. `execSync` and `spawnSync` throw `ENOSYS`. |
-| `quickjs` `require` | Builtins `fs`, `fs/promises`, and `child_process`, plus a relative or absolute CommonJS file read from the live workspace. |
+| `path`, `os`, `buffer`, `events`, `stream`, `util`, `url`, `assert`, `zlib`, `crypto`, `tls`, `http`, `https` | The Workers `nodejs_compat` implementations, with the same `tls.rootCertificates` and `X509Certificate` fallbacks as before. |
 
-`snapshot` also has the Workers `nodejs_compat` implementations of `path`, `os`, `buffer`, `events`, `stream`, `util`, `url`, `assert`, `zlib`, `crypto`, `tls.rootCertificates`, and `http` / `https` `get` / `request` over `fetch`. `quickjs` does not. A script that needs those stays on `snapshot`.
+`registerWorkerCli` is the hook for a later worker-side handler for a specific bin (`tsc`, `vitest`, `biome`). A handler that returns a result finishes the invocation. Returning `null` continues with the graph walk. No such handler is registered yet.
 
-Not supported, and documented so a script can fail loudly instead of half-working:
+Not supported on the worker, and documented so a script can fail loudly instead of half-working:
 
+- `fs` and `node:fs`. Those commands run on the container.
 - Native addons, `vm`, `worker_threads`, `cluster`, `dgram`, `inspector`, and `net` sockets.
-- `http.Server` / `https.Server`, agents, and raw sockets. `http.get` is fetch-shaped on `snapshot`.
+- `http.Server` / `https.Server`, agents, and raw sockets. `http.get` is fetch-shaped.
 - Interactive REPL, TTY, and readline.
-- `fs.watch` observes writes made through this process's `fs` only. It does not see the shell or the container during the run, except that a later sync read on `quickjs` sees the bytes.
-- On `snapshot`, sync `fs` only sees the preloaded snapshot. Async `fs` reads can still fetch a file the snapshot left out.
-- On `snapshot`, dynamic `require(variable)` and top-level await in a required file. The entry script may be async.
-- ESM that is not a straight rewrite of `import` / `export` into CommonJS (`snapshot`). `quickjs` evaluates CommonJS with `eval`.
-- `chown` is visible to `stat` inside a `snapshot` process and is not stored on the workspace. Hard links flush as separate copies.
+- Top-level await in a required file. The entry script may be async.
+- ESM that is not a straight rewrite of `import` / `export` into CommonJS.
 - A single package extract is capped at 64 MiB.
-- QuickJS can suspend one host call at a time per wasm module. A nested `node` gets a second module.
+
+The container does not see `/workspace/node_modules`. `@cloudflare/computer`'s public `ContainerBackend` options are the container host, workspace ref, egress, and `ignore`. Sync pushes `vfs_nodes` and `vfs_changes`. A passthrough mount is not in that log, and there is no public option that mounts the R2 cache inside `computerd`. A fallback that needs those packages needs that API first.
 
 `node -v` reports `v22.21.1`, matching the Node 22 line on the container image. `process.platform` / `process.arch` are `linux` / `x64`.
 
@@ -414,9 +398,9 @@ wrangler secret put GH_WASM_URL
 
 Routing (including mixed pipelines, wrappers, `bash -c`, dynamic words, parse errors, and `npm` / `npx` / `node` staying on the worker), the default command set and customisation, the `gh` module group, AI SDK tool wiring, and the container idle lifecycle (start, reuse, reset, destroy, in-flight alarm) with fakes. Constructing `WorkerShellBackend` and `ContainerBackend` is checked against the installed package.
 
-`npm ci` is tested with a fake registry and an in-memory R2: a missing tarball is fetched, its integrity is checked, a second run does not fetch it again, a mismatch stores nothing, and the read-only mount serves the file without copying it into the workspace. An emulated `node` runs a broad `fs` script (sync, callback, promises, streams, `stat` / `lstat` / `readdir` / `mkdir` / `rm` / `rename` / `symlink` / `readlink` / `realpath` / `access` / `watch`, and `EROFS` on the mount) against that workspace; the journal is applied and a later just-bash `cat` sees the write. The same script runs on the QuickJS backend, including a sync read that sees a write made from outside the process between two `readFileSync` calls. A Miniflare Worker Loader runs the V8 snapshot runner, proves `WebAssembly.Suspending` / `WebAssembly.promising` with no extra compatibility flag, and runs the QuickJS isolate: a sync read suspends, the parent changes the bytes, and a second command on the same `get` id sees the warm isolate. `process.exit` codes, `child_process.exec` routed through the shell, `spawnSync` returning `ENOSYS`, `npm run` bin rewriting, container fallback, and `npx` from the cache are covered the same way.
+`npm ci` is tested with a fake registry and an in-memory R2: a missing tarball is fetched, its integrity is checked, a second run does not fetch it again, a mismatch stores nothing, and the read-only mount serves the file without copying it into the workspace. An emulated `node` runs an `fs/promises` script (`writeFile`, `readFile`, `appendFile`, `mkdir`, `readdir`, `rename`, `symlink`, `readlink`, `lstat`, `realpath`, `access`, `open` / `read`, `chmod`, `copyFile`, `rm`, and `EROFS` on the mount) against that workspace. A second read sees a write made from outside the process, and a file larger than 1 MiB is read in ranges. The preflight sends `require("fs")`, `import "node:fs"`, a local dependency, a `node_modules` dependency, and a dynamic `require` or `import` to the container, and `node` does that before the worker starts. A Miniflare Worker Loader runs the same runtime: the write is visible immediately, the mount write is `EROFS`, and the second read sees the parent's update. `process.exit` codes, `child_process.exec` routed through the shell, `spawnSync` returning `ENOSYS`, `npm run` bin rewriting, container fallback, and `npx` from the cache are covered the same way.
 
-One test loads that runtime through Miniflare's Worker Loader, which is the same binding wrangler exposes as `worker_loaders`. It runs a script in the isolate, checks the write journal, and checks `EROFS`. The workerd binary shipped with the installed Miniflare accepts compatibility dates through `2025-12-10`, so that test pins the date there. `createMjolnir`'s `runNode` uses `2026-06-17`, matching the example worker. A real container and a running `computerd` are not part of the test run.
+The workerd binary shipped with the installed Miniflare accepts compatibility dates through `2025-12-10`, so that test pins the date there. `createMjolnir`'s `runNode` uses `2026-06-17`, matching the example worker. A real container and a running `computerd` are not part of the test run.
 
 ## Limitations
 

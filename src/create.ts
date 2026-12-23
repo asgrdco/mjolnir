@@ -162,7 +162,7 @@ export function createMjolnir(options: CreateMjolnirOptions): Mjolnir {
       return bashTools(this, toolOptions);
     },
     handleFetch(request) {
-      if (new URL(request.url).hostname === "mjolnir-quickjs-host") {
+      if (new URL(request.url).hostname === "mjolnir-node-fs") {
         if (!nodeRouter) return Promise.resolve(new Response("node is disabled", { status: 404 }));
         return nodeRouter.hostFetch(request);
       }

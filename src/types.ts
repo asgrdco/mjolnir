@@ -210,15 +210,7 @@ export interface CreateMjolnirOptions {
    * Worker-side `npm ci`, `npm run`, `npx`, and `node`. Enabled when
    * `packages` is set. `false` sends those commands to the container.
    */
-  node?: false | {
-      registry?: string;
-      /**
-       * `snapshot` (default) compiles the script into a V8 Dynamic Worker and
-       * serves sync fs from a snapshot. `quickjs` runs the script in QuickJS
-       * and suspends each sync fs call until the workspace answers.
-       */
-      backend?: "snapshot" | "quickjs";
-    };
+  node?: false | { registry?: string };
   commands?: CommandCustomization;
   /**
    * Extra `WorkerShellBackend` options. `loader`, `workspace`, `ctx`,

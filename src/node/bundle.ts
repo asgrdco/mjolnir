@@ -24,7 +24,38 @@ const SPEC_RE = [
   /require\(\s*(['"])([^'"]+)\1\s*\)/g,
   /import\s+(?:[^'";]*?\s+from\s+)?(['"])([^'"]+)\1/g,
   /import\(\s*(['"])([^'"]+)\1\s*\)/g,
+  /export\s+(?:[^'";]*?\s+from\s+)(['"])([^'"]+)\1/g,
 ];
+
+const SYNC_FS = new Set(["fs", "node:fs"]);
+
+/** A specifier the Dynamic Worker cannot serve. The caller runs the command on the container. */
+export class GraphFallback extends Error {
+  constructor(
+    readonly reason: "sync-fs" | "dynamic-specifier",
+    detail: string,
+  ) {
+    super(detail);
+    this.name = "GraphFallback";
+  }
+}
+
+/**
+ * `require(expr)` or `import(expr)` whose argument is not a string literal.
+ * String literals are stripped first so `require("fs/promises")` stays a
+ * static edge. A leftover call is treated as unresolvable.
+ */
+export function hasDynamicSpecifier(source: string): boolean {
+  const stripped = source.replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`/g, "''");
+  return /\brequire\s*\(\s*(?!['"])/.test(stripped) || /\bimport\s*\(\s*(?!['"])/.test(stripped);
+}
+
+export function usesSyncFs(source: string): string | null {
+  for (const spec of staticSpecs(source)) {
+    if (SYNC_FS.has(spec)) return spec;
+  }
+  return null;
+}
 
 export function staticSpecs(source: string): string[] {
   const specs = new Set<string>();
@@ -137,6 +168,13 @@ export async function bundleGraph(
   async function add(filename: string, source: string, asyncMain: boolean): Promise<void> {
     if (seen.has(filename)) return;
     seen.add(filename);
+    const syncFs = usesSyncFs(source);
+    if (syncFs) {
+      throw new GraphFallback("sync-fs", `${filename} imports ${syncFs}; the worker only implements fs/promises`);
+    }
+    if (hasDynamicSpecifier(source)) {
+      throw new GraphFallback("dynamic-specifier", `${filename} uses a require() or import() that is not a string literal`);
+    }
     const wrapped = filename.endsWith(".json") ? wrapJsonModule(source) : wrapUserModule(source, asyncMain);
     bytes += wrapped.length;
     if (bytes > budget) {

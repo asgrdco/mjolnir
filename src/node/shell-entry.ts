@@ -9,14 +9,12 @@ export function nodeCommands(
   env: NodeDeps["env"],
   workerCommands: readonly string[],
   registry: string,
-  backend: NodeDeps["backend"] = "snapshot",
 ): Array<{ name: string; execute(args: string[], ctx: CommandCtx): Promise<{ stdout: string; stderr: string; exitCode: number }> }> {
   const deps: NodeDeps = {
     env,
     registry,
     runnerSource,
     workerCommands: new Set(workerCommands),
-    backend,
   };
   return [
     { name: "npm", execute: (args, ctx) => npmCommand(args, ctx, deps) },

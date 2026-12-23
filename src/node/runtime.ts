@@ -5,13 +5,11 @@ import path from "node:path";
 import { PassThrough, Readable, Writable } from "node:stream";
 import tls from "node:tls";
 
-import { serializeOps, type SerializedOp } from "./apply.js";
 import { isBuiltin } from "./bundle.js";
 import { fsError, moduleNotFound } from "./errors.js";
 import { ROOT_CERTIFICATES } from "./generated/ca-roots.js";
 import { NODE_VERSION } from "./limits.js";
-import { MemoryFs, type SnapshotNode } from "./memory-fs.js";
-import { createNodeFs, type FsBridge } from "./node-fs.js";
+import { createPromiseFs, type FsBridge } from "./promise-fs.js";
 import { quoteSh } from "./paths.js";
 import { createX509 } from "./x509.js";
 
@@ -23,8 +21,9 @@ export interface RunInput {
   cwd: string;
   env: Record<string, string>;
   stdin: string;
-  snapshot: SnapshotNode[];
-  readonlyPrefixes: string[];
+  /** Host URL and session token. The Dynamic Worker uses them; unit tests pass a bridge instead. */
+  host?: string;
+  token?: string;
   /** `${from}\0${spec}` → absolute module id, produced with the graph. */
   resolutions?: Record<string, string>;
 }
@@ -33,7 +32,6 @@ export interface RunResult {
   exitCode: number;
   stdout: string;
   stderr: string;
-  ops: SerializedOp[];
 }
 
 export type ModuleFn = (
@@ -61,21 +59,24 @@ class ExitSignal extends Error {
 }
 
 /**
- * Run a precompiled module table against a workspace snapshot.
- * The same function runs in unit tests and inside the Dynamic Worker.
- * There is no `eval` and no `new Function` on this path.
+ * Run a precompiled module table. `fs/promises` calls go through `bridge`
+ * to the live workspace. The same function runs in unit tests and inside
+ * the Dynamic Worker. There is no `eval` and no `new Function` on this path.
  */
 export async function runWithModules(
   input: RunInput,
   modules: Record<string, ModuleFn>,
   bridge?: RuntimeBridge,
 ): Promise<RunResult> {
-  const mem = new MemoryFs(input.readonlyPrefixes);
-  mem.load(input.snapshot);
   let cwd = input.cwd || "/";
   const stdout: string[] = [];
   const stderr: string[] = [];
-  const fsBinding = createNodeFs(mem, () => cwd, bridge);
+  const fsBinding = createPromiseFs(
+    {
+      call: (op, payload) => bridge?.call(op, payload) ?? Promise.resolve({ error: "ENOSYS", message: "no filesystem bridge" }),
+    },
+    () => cwd,
+  );
   const proc = createProcess({
     argv: input.argv,
     execArgv: input.execArgv,
@@ -126,7 +127,7 @@ export async function runWithModules(
     (globalThis as { Buffer?: typeof Buffer }).Buffer = previous.Buffer;
     globalThis.console = previous.console;
   }
-  return { exitCode, stdout: stdout.join(""), stderr: stderr.join(""), ops: serializeOps(mem.ops) };
+  return { exitCode, stdout: stdout.join(""), stderr: stderr.join("") };
 }
 
 function createProcess(options: {
@@ -251,7 +252,7 @@ function makeRequire(
   entryId: string,
   modules: Record<string, ModuleFn>,
   resolutions: Record<string, string>,
-  fsBinding: ReturnType<typeof createNodeFs>,
+  fsBinding: ReturnType<typeof createPromiseFs>,
   proc: ReturnType<typeof createProcess>,
   bridge: RuntimeBridge | undefined,
   consoleImpl: Console,
@@ -311,7 +312,7 @@ function resolveRelative(from: string, spec: string, modules: Record<string, Mod
 }
 
 function builtinMap(
-  fsBinding: ReturnType<typeof createNodeFs>,
+  fsBinding: ReturnType<typeof createPromiseFs>,
   proc: ReturnType<typeof createProcess>,
   bridge: RuntimeBridge | undefined,
   hostRequire: NodeRequire,

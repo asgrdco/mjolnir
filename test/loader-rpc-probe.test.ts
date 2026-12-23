@@ -20,7 +20,7 @@ describe("durable object via worker loopback", () => {
       export class Agent extends DurableObject {
         async fetch(request) {
           const url = new URL(request.url);
-          if (url.hostname === "mjolnir-quickjs-host") {
+          if (url.hostname === "mjolnir-node-fs") {
             const body = await request.json();
             return Response.json({ saw: body.n + 1 });
           }
@@ -33,7 +33,7 @@ describe("durable object via worker loopback", () => {
           }));
           const response = await child.getEntrypoint().fetch("https://child/", {
             method: "POST",
-            body: JSON.stringify({ host: "https://mjolnir-quickjs-host/fs?id=" + this.ctx.id.toString() }),
+            body: JSON.stringify({ host: "https://mjolnir-node-fs/fs?id=" + this.ctx.id.toString() }),
           });
           return new Response(await response.text(), { status: response.status });
         }
@@ -41,7 +41,7 @@ describe("durable object via worker loopback", () => {
       export default {
         async fetch(request, env) {
           const url = new URL(request.url);
-          if (url.hostname === "mjolnir-quickjs-host") {
+          if (url.hostname === "mjolnir-node-fs") {
             const id = env.AGENT.idFromString(url.searchParams.get("id"));
             return env.AGENT.get(id).fetch(request);
           }
