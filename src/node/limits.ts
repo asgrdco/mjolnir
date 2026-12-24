@@ -1,7 +1,14 @@
-/** Reported by `node -v` and `process.version`. The container image tracks Node 22. */
-export const NODE_VERSION = "22.21.1";
+/** Reported by `node -v` and `process.version`. The container image tracks Node 26. */
+export const NODE_VERSION = "26.15.1";
 
-export const NPM_VERSION = "10.9.2";
+/** `process.versions.modules` for Node 26. Native addons are keyed by this ABI. */
+export const NODE_MODULE_VERSION = "147";
+
+/**
+ * Reported by `npm -v`. Node 26 ships npm 11; the container image installs this
+ * npm 12 release on top of it.
+ */
+export const NPM_VERSION = "12.2.3";
 
 /**
  * Dynamic Workers reject a module graph at 64 MiB. Stay under that so the

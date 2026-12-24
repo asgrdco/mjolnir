@@ -244,7 +244,7 @@ Not supported on the worker, and documented so a script can fail loudly instead 
 
 The container does not see `/workspace/node_modules`. `@cloudflare/computer`'s public `ContainerBackend` options are the container host, workspace ref, egress, and `ignore`. Sync pushes `vfs_nodes` and `vfs_changes`. A passthrough mount is not in that log, and there is no public option that mounts the R2 cache inside `computerd`. A fallback that needs those packages needs that API first.
 
-`node -v` reports `v22.21.1`, matching the Node 22 line on the container image. `process.platform` / `process.arch` are `linux` / `x64`.
+`node -v` reports `v26.15.1`, matching the Node 26 line on the container image. `npm -v` reports `12.2.3`. Node 26 ships npm 11, so the image installs that npm 12 release on top of it. `process.platform` / `process.arch` are `linux` / `x64`.
 
 ## `gh`
 
@@ -377,7 +377,7 @@ Build first: the example resolves `@asgrd/mjolnir` from `dist/`. `npm run dev` r
 "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MjolnirAgent"] }]
 ```
 
-The image has to run `computerd`. [`example/Dockerfile`](example/Dockerfile) copies it from `ghcr.io/cloudflare/computer-computerd-linux-x64:0.11.5` (the same version as the `@cloudflare/computer` peer) onto Debian with `git`, `curl`, `jq`, `python3`, and Node. Node on the image is the fallback for a script `npm run` sends back, and for `node: false`. Add anything else your agents run on the container there.
+The image has to run `computerd`. [`example/Dockerfile`](example/Dockerfile) copies it from `ghcr.io/cloudflare/computer-computerd-linux-x64:0.11.5` (the same version as the `@cloudflare/computer` peer) onto Debian with `git`, `curl`, `jq`, `python3`, Node 26, and npm 12. Node on the image is the fallback for a script `npm run` sends back, and for `node: false`. Add anything else your agents run on the container there.
 
 **Re-exports.** The worker entry must re-export `WorkspaceServiceProxy` and `WorkspaceProxy` from `@cloudflare/computer` so `ctx.exports` can build the shell and container loopbacks.
 

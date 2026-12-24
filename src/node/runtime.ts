@@ -8,7 +8,7 @@ import tls from "node:tls";
 import { isBuiltin } from "./bundle.js";
 import { fsError, moduleNotFound } from "./errors.js";
 import { ROOT_CERTIFICATES } from "./generated/ca-roots.js";
-import { NODE_VERSION } from "./limits.js";
+import { NODE_MODULE_VERSION, NODE_VERSION } from "./limits.js";
 import { createPromiseFs, type FsBridge } from "./promise-fs.js";
 import { quoteSh } from "./paths.js";
 import { createX509 } from "./x509.js";
@@ -159,7 +159,7 @@ function createProcess(options: {
     execArgv: options.execArgv,
     execPath: "/workspace/.mjolnir/node",
     version: `v${NODE_VERSION}`,
-    versions: { node: NODE_VERSION, modules: "127" },
+    versions: { node: NODE_VERSION, modules: NODE_MODULE_VERSION },
     platform: "linux",
     arch: "x64",
     pid: 1,
