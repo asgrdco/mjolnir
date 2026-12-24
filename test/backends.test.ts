@@ -3,7 +3,14 @@ import { WorkerShellBackend } from "@cloudflare/computer/backends/worker-shell";
 import { describe, expect, it } from "vitest";
 
 import { assembleMjolnir, type DefaultShellModules } from "../src/assemble.js";
+import type { PackageBucket } from "../src/node/r2.js";
 import type { CreateMjolnirOptions } from "../src/types.js";
+
+const packages: PackageBucket = {
+  get: async () => null,
+  put: async () => undefined,
+  head: async () => null,
+};
 
 const modules: DefaultShellModules = {
   curl: { "feature-curl.js": { js: "export {};" } },
@@ -48,6 +55,7 @@ describe("public computer backends", () => {
       }),
       getWorkspace: async () => ({}),
       gh: { wasmURL: "https://example.invalid/gh.wasm" },
+      packages,
     };
     const plan = assembleMjolnir(options, modules);
     const shell = new WorkerShellBackend({

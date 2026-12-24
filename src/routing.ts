@@ -38,11 +38,12 @@ export interface DecideBackendOptions {
  *
  * A script stays on the worker only when every command word is a static
  * literal in `workerCommands`. just-bash builtins and core commands are
- * in that set; `git`, `curl`, `jq`, `python`, `python3`, and `gh` are
- * too, unless the caller removed them.
+ * in that set; `git`, `curl`, `jq`, `python`, `python3`, `gh`, `npm`,
+ * `npx`, and `node` are too, unless the caller removed them. Removing
+ * any one of `npm`, `npx`, or `node` removes all three.
  *
  * The whole script goes to the container when:
- * - any static command word is outside the set (`cat file | npm test`);
+ * - any static command word is outside the set (`cat file | make test`);
  * - a command word is not a static literal (`$cmd install`);
  * - `bash` / `sh` is asked to run a file, or `source` / `.` reads one
  *   (the file is not visible here);

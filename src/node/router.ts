@@ -1,0 +1,143 @@
+import { RpcTarget } from "cloudflare:workers";
+
+import { decideBackend } from "../routing.js";
+import type { MjolnirExecOptions, RouteDecision } from "../types.js";
+import { NODE_FS_HOST } from "./limits.js";
+import { saveManifest, type ManifestHolder, type ManifestStorage, type MountManifest } from "./manifest.js";
+import type { FsResponse } from "./promise-fs.js";
+import type { RunInput, RunResult } from "./runtime.js";
+
+interface WorkerCode {
+  compatibilityDate: string;
+  compatibilityFlags?: string[];
+  mainModule: string;
+  modules: Record<string, string | { js?: string; wasm?: ArrayBuffer }>;
+  env?: Record<string, unknown>;
+  globalOutbound?: unknown;
+}
+
+interface WorkerStub {
+  getEntrypoint(): {
+    fetch(request: Request): Promise<Response>;
+  };
+  [Symbol.dispose]?: () => void;
+}
+
+interface DynamicLoader {
+  load?(code: WorkerCode): WorkerStub;
+  get(id: string, getCode: () => WorkerCode | Promise<WorkerCode>): WorkerStub;
+}
+
+type Egress = { mode: "direct" } | { mode: "none" } | { mode: "http-gateway"; gateway: { fetch(request: Request): Promise<Response> } };
+
+export interface RouterDeps {
+  workerCommands: ReadonlySet<string>;
+  workerBackendId: string;
+  containerBackendId: string;
+  exec(command: string, options: MjolnirExecOptions): Promise<{ stdout: string; stderr: string; exitCode: number }>;
+  loader: DynamicLoader;
+  holder: ManifestHolder;
+  storage: ManifestStorage;
+  egress?: Egress;
+  /** `ctx.id.toString()` of the durable object that owns the workspace. */
+  durableObjectId: string;
+}
+
+interface NodeBridge {
+  call(op: string, payload: Record<string, unknown>): Promise<FsResponse>;
+}
+
+/**
+ * Host half of `node` / `npm`. The shell worker calls these methods.
+ * `runNode` loads the script on the durable object's Worker Loader, so the
+ * shell does not need a nested loader binding.
+ */
+export class MjolnirRouter extends RpcTarget {
+  /** Live filesystem bridges for node commands currently inside a Dynamic Worker. */
+  private readonly sessions = new Map<string, NodeBridge>();
+
+  constructor(private readonly deps: RouterDeps) {
+    super();
+  }
+
+  /** `fetch` handler for `https://mjolnir-node-fs/`. The worker entry forwards it here. */
+  async hostFetch(request: Request): Promise<Response> {
+    let body: { token?: string; op?: string; payload?: Record<string, unknown> };
+    try {
+      body = (await request.json()) as { token?: string; op?: string; payload?: Record<string, unknown> };
+    } catch {
+      return Response.json({ error: "EIO", message: "node fs body is not json" }, { status: 400 });
+    }
+    const bridge = body.token ? this.sessions.get(body.token) : undefined;
+    if (!bridge || !body.op) {
+      return Response.json({ error: "ENOENT", message: "node fs session is gone" }, { status: 404 });
+    }
+    return Response.json(await bridge.call(body.op, body.payload ?? {}));
+  }
+
+  decide(command: string): RouteDecision {
+    return decideBackend(command, this.deps.workerCommands, {
+      workerBackendId: this.deps.workerBackendId,
+      containerBackendId: this.deps.containerBackendId,
+    });
+  }
+
+  exec(command: string, options: MjolnirExecOptions = {}) {
+    return this.deps.exec(command, options);
+  }
+
+  async setManifest(manifest: MountManifest): Promise<void> {
+    await saveManifest(this.deps.holder, this.deps.storage, manifest);
+  }
+
+  async runNode(request: { modules: Record<string, string>; input: RunInput; bridge?: unknown }): Promise<RunResult> {
+    const token = crypto.randomUUID();
+    const bridge = request.bridge as NodeBridge | undefined;
+    if (bridge) this.sessions.set(token, bridge);
+    let worker: WorkerStub | undefined;
+    try {
+      const outbound = await workerLoopback();
+      const host = `https://${NODE_FS_HOST}/fs?id=${encodeURIComponent(this.deps.durableObjectId)}`;
+      const code: WorkerCode = {
+        compatibilityDate: "2026-06-17",
+        compatibilityFlags: ["nodejs_compat"],
+        mainModule: "run.js",
+        modules: Object.fromEntries(Object.entries(request.modules).map(([name, js]) => [name, { js }])),
+        // A durable-object stub cannot be an outbound on this workerd.
+        // The worker's own default export can, and it forwards this host.
+        globalOutbound: outbound,
+      };
+      worker = this.deps.loader.load
+        ? this.deps.loader.load(code)
+        : this.deps.loader.get(`mjolnir-node-${token}`, () => code);
+      const response = await worker.getEntrypoint().fetch(
+        new Request("https://mjolnir.local/node", {
+          method: "POST",
+          body: JSON.stringify({ ...request.input, token, host }),
+        }),
+      );
+      const text = await response.text();
+      return JSON.parse(text) as RunResult;
+    } catch (error) {
+      return {
+        exitCode: 1,
+        stdout: "",
+        stderr: `node: ${error instanceof Error ? error.message : error}\n`,
+      };
+    } finally {
+      this.sessions.delete(token);
+      worker?.[Symbol.dispose]?.();
+    }
+  }
+}
+
+async function workerLoopback(): Promise<{ fetch(request: Request): Promise<Response> }> {
+  const workers = (await import("cloudflare:workers")) as {
+    exports?: { default?: { fetch(request: Request): Promise<Response> } };
+  };
+  const entry = workers.exports?.default;
+  if (!entry || typeof entry.fetch !== "function") {
+    throw new Error("node needs the worker's default export as a loopback. Export the worker fetch as default.");
+  }
+  return entry;
+}

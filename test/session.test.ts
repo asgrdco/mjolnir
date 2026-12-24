@@ -83,22 +83,22 @@ describe("routed exec", () => {
     expect(listed.container).toBeUndefined();
     expect(box.running()).toBe(false);
 
-    const mixed = await box.exec("echo hi > /workspace/note.txt && npm test");
+    const mixed = await box.exec("echo hi > /workspace/note.txt && make test");
     expect(mixed).toMatchObject({
       backend: "container-shell",
       container: "start",
-      decision: { reason: "unsupported-command", unsupported: ["npm"] },
+      decision: { reason: "unsupported-command", unsupported: ["make"] },
     });
     expect(box.calls.map((call) => call.backend)).toEqual(["worker-shell", "container-shell"]);
-    expect(box.calls[1]?.command).toBe("echo hi > /workspace/note.txt && npm test");
+    expect(box.calls[1]?.command).toBe("echo hi > /workspace/note.txt && make test");
     expect(box.running()).toBe(true);
   });
 
   it("reuses the container, resets the idle window, and destroys it when the window expires", async () => {
     const box = session();
-    expect((await box.exec("npm install")).container).toBe("start");
+    expect((await box.exec("make install")).container).toBe("start");
     box.advance(1_000);
-    expect((await box.exec("npm test")).container).toBe("reuse");
+    expect((await box.exec("make test")).container).toBe("reuse");
     expect(box.destroyed).toEqual([]);
 
     box.advance(5_000);
@@ -106,7 +106,7 @@ describe("routed exec", () => {
     expect(box.destroyed).toEqual(["mjolnir idle timeout"]);
     expect(box.running()).toBe(false);
 
-    expect((await box.exec("npm test")).container).toBe("start");
+    expect((await box.exec("make test")).container).toBe("start");
     expect(box.calls.filter((call) => call.backend === "container-shell")).toHaveLength(3);
   });
 
@@ -122,7 +122,7 @@ describe("routed exec", () => {
   it("leaves a worker file-producing command and a later container command as separate execs", async () => {
     const box = session();
     await box.exec("echo hello > /workspace/hello.txt");
-    await box.exec("npm test -- hello.txt");
+    await box.exec("make test -- hello.txt");
     expect(box.calls.map((call) => call.backend)).toEqual(["worker-shell", "container-shell"]);
   });
 });

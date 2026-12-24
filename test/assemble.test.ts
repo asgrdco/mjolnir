@@ -2,7 +2,14 @@ import { describe, expect, it } from "vitest";
 
 import { assembleMjolnir, type DefaultShellModules } from "../src/assemble.js";
 import { DEFAULT_CONTAINER_IDLE_TIMEOUT_MS } from "../src/container-keeper.js";
+import type { PackageBucket } from "../src/node/r2.js";
 import type { CreateMjolnirOptions } from "../src/types.js";
+
+const packages: PackageBucket = {
+  get: async () => null,
+  put: async () => undefined,
+  head: async () => null,
+};
 
 const modules: DefaultShellModules = {
   curl: { "feature-curl.js": { js: "export const curl = true;" } },
@@ -29,6 +36,7 @@ function options(overrides: Partial<CreateMjolnirOptions> = {}): CreateMjolnirOp
     }),
     getWorkspace: async () => ({}),
     gh: { wasmURL: "https://example.invalid/gh.wasm" },
+    packages,
     ...overrides,
   };
 }
@@ -65,17 +73,28 @@ describe("assembleMjolnir", () => {
         "shell-base.js",
         "gh-bootstrap.js",
         "mjolnir-user-commands.js",
+        "node-commands.js",
       ]),
     );
     const shell = plan.shell.commands.find((group) => group["shell.js"])?.["shell.js"]?.js ?? "";
     expect(shell).toContain("ghCommand()");
+    expect(shell).toContain("nodeCommands(this.env");
     expect(shell).toContain("shell-base.js");
+    expect(plan.workspace.mounts).toHaveProperty(["/workspace/node_modules"]);
     const bootstrap = plan.shell.commands.find((group) => group["gh-bootstrap.js"])?.["gh-bootstrap.js"]?.js ?? "";
     expect(bootstrap).toContain("https://example.invalid/gh.wasm");
     for (const name of ["git", "curl", "jq", "python", "python3", "gh", "cat"]) {
       expect(plan.workerCommands.has(name), name).toBe(true);
     }
+    for (const name of ["npm", "npx", "node"]) expect(plan.workerCommands.has(name), name).toBe(true);
+  });
+
+  it("requires the R2 package bucket when node commands stay on the worker", () => {
+    expect(() => assembleMjolnir(options({ packages: undefined }), modules)).toThrow(/packages/);
+    const plan = assembleMjolnir(options({ node: false, packages: undefined }), modules);
     expect(plan.workerCommands.has("npm")).toBe(false);
+    expect(plan.node.enabled).toBe(false);
+    expect(plan.workspace.mounts).not.toHaveProperty(["/workspace/node_modules"]);
   });
 
   it("requires a wasm URL when gh is enabled", () => {

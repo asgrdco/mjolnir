@@ -2,9 +2,10 @@
 # @cloudflare/computer's ContainerBackend talks to. The tag tracks the
 # @cloudflare/computer version in package.json.
 #
-# Binaries here are what the worker shell does not run itself: npm, a
-# system python, and anything else you add. git, curl, and jq are also
-# installed so a command that was routed here still has them.
+# Node stays on the image for scripts the worker routes back to the
+# container (a package.json script that is not `node` or a cached bin,
+# or an exec forced onto the container). git, curl, jq, and python are
+# here too, so a command that was routed here still has them.
 
 FROM ghcr.io/cloudflare/computer-computerd-linux-x64:0.11.5 AS computerd
 
@@ -16,10 +17,11 @@ RUN apt-get update \
  && mkdir -p /etc/apt/keyrings \
  && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
       | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
- && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" \
+ && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_26.x nodistro main" \
       > /etc/apt/sources.list.d/nodesource.list \
  && apt-get update \
  && apt-get install -y --no-install-recommends nodejs \
+ && npm install -g npm@12.2.3 \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=computerd /usr/local/bin/computerd /usr/local/bin/computerd

@@ -10,6 +10,10 @@
 
   "worker_loaders": [{ "binding": "LOADER" }],
 
+  // Shared npm package cache. `npm ci` fills it; the workspace mounts it
+  // read-only at /workspace/node_modules. One bucket can serve every session.
+  "r2_buckets": [{ "binding": "PACKAGES", "bucket_name": "mjolnir-packages" }],
+
   "containers": [
     {
       "class_name": "MjolnirAgent",
