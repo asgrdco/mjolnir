@@ -114,8 +114,10 @@ export type GhOptions =
       /** Set false to leave `gh` off the worker shell. */
       enabled?: boolean;
       /**
-       * URL the Dynamic Worker fetches `gh.wasm` from. Required when `gh`
-       * is enabled, unless `commands.override.gh` supplies the group.
+       * URL the host fetches `gh.wasm` from. Required when `gh` is
+       * enabled, unless `commands.override.gh` supplies the group.
+       * The bytes are compiled by the Worker Loader, not by
+       * `WebAssembly.compile` inside an isolate.
        */
       wasmURL?: string;
       /**

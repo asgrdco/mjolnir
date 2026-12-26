@@ -73,7 +73,8 @@ export function createMjolnir(options: CreateMjolnirOptions): Mjolnir {
       throw new Error("mjolnir router is not ready");
     },
   };
-  const nodeRouter = plan.node.enabled
+  const routerNeeded = plan.node.enabled || plan.gh.enabled;
+  const nodeRouter = routerNeeded
     ? new MjolnirRouter({
         workerCommands: plan.workerCommands,
         workerBackendId: plan.workerBackendId,
@@ -84,6 +85,10 @@ export function createMjolnir(options: CreateMjolnirOptions): Mjolnir {
         storage: options.storage,
         egress: plan.shell.egress as ConstructorParameters<typeof MjolnirRouter>[0]["egress"],
         durableObjectId: options.host.id,
+        gh:
+          plan.gh.enabled && plan.gh.wasmURL
+            ? { wasmURL: plan.gh.wasmURL, wasmExecSource: plan.gh.wasmExecSource }
+            : undefined,
       })
     : undefined;
   const loader = nodeRouter
@@ -163,7 +168,7 @@ export function createMjolnir(options: CreateMjolnirOptions): Mjolnir {
     },
     handleFetch(request) {
       if (new URL(request.url).hostname === "mjolnir-node-fs") {
-        if (!nodeRouter) return Promise.resolve(new Response("node is disabled", { status: 404 }));
+        if (!nodeRouter) return Promise.resolve(new Response("gh/node host is disabled", { status: 404 }));
         return nodeRouter.hostFetch(request);
       }
       return containerBackend.handleFetch(request);

@@ -22,7 +22,7 @@ interface Env {
   GH_TOKEN?: string;
   GITHUB_TOKEN?: string;
   GH_ENTERPRISE_TOKEN?: string;
-  /** URL of gh.wasm. The shell isolate fetches it; it is not bundled. */
+  /** URL of gh.wasm. The host fetches it; it is not bundled. */
   GH_WASM_URL: string;
 }
 
@@ -85,13 +85,17 @@ export class MjolnirAgent extends withWorkspace(MjolnirBase, (self) => {
 export default {
   async fetch(request, env): Promise<Response> {
     const url = new URL(request.url);
-    // node fs/promises calls come back through this worker, then to the object
-    // named by `id`. The dynamic worker's outbound is this default export.
+    // node fs/promises and gh filesystem calls come back through this worker,
+    // then to the object named by `id`. The dynamic worker's outbound is this
+    // default export.
     if (url.hostname === "mjolnir-node-fs") {
       const raw = url.searchParams.get("id");
       if (!raw) return new Response("missing id", { status: 400 });
       return env.MjolnirAgent.get(env.MjolnirAgent.idFromString(raw)).fetch(request);
     }
+    // gh GitHub API calls leave the on-demand worker through this outbound.
+    // Inbound requests carry `cf`; those proxied fetches do not.
+    if (!request.cf) return fetch(request);
     const name = url.searchParams.get("session") ?? "default";
     const id = env.MjolnirAgent.idFromName(name);
     return env.MjolnirAgent.get(id).fetch(request);

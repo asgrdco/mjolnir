@@ -50,6 +50,11 @@ export interface MjolnirPlan {
     registry: string;
     holder: ManifestHolder;
   };
+  gh: {
+    enabled: boolean;
+    wasmURL?: string;
+    wasmExecSource?: string;
+  };
 }
 
 function readGh(gh: GhOptions | undefined): {
@@ -75,7 +80,7 @@ const NODE_PACKAGES_ERROR =
 
 const GH_URL_ERROR =
   "mjolnir: gh.wasmURL is required. Build bin/gh.wasm with ./wasm/build.sh in " +
-  "https://github.com/asgrdco/gh-cli (Go 1.27.5) and host it where the Dynamic Worker " +
+  "https://github.com/asgrdco/gh-cli (Go 1.27.5) and host it where this worker " +
   "can fetch it. Pass gh: false to leave gh off the worker shell.";
 
 /**
@@ -180,5 +185,10 @@ export function assembleMjolnir(options: CreateMjolnirOptions, modules: DefaultS
       },
     },
     node: { enabled: nodeEnabled, registry, holder },
+    gh: {
+      enabled: ghEnabled && !(typeof override.gh === "object" && override.gh !== null),
+      wasmURL: gh.wasmURL,
+      wasmExecSource: gh.wasmExecSource,
+    },
   };
 }
