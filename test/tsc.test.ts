@@ -8,7 +8,7 @@ import { ensureTscHandler, findJsCompiler, resetTscHandlerForTests, tscCommand, 
 import { runTscJob } from "../src/node/tsc-job.js";
 import { runTscCompiler } from "../src/node/tsc-runtime.js";
 import { memoryBucket } from "./memory-bucket.js";
-import { compileCompiler, workspaceWithTypescript } from "./tsc-fs.js";
+import { compileCompiler, typescript603Files, workspaceWithR2Packages, workspaceWithTypescript } from "./tsc-fs.js";
 
 const COMPILER = "/workspace/node_modules/typescript/lib/_tsc.js";
 
@@ -285,6 +285,69 @@ describe("tsc command entry points", () => {
     expect(result.exitCode, result.stderr).toBe(0);
     expect(result.stdout).toContain("Version 6.0.3");
   }, 30000);
+
+  it("compiles against R2-mounted node_modules that are not on ctx.fs", async () => {
+    const { fs, bridge, bucket, manifest } = await workspaceWithR2Packages(
+      {
+        "/workspace/tsconfig.json": JSON.stringify({
+          compilerOptions: {
+            strict: true,
+            target: "ES2022",
+            module: "NodeNext",
+            moduleResolution: "NodeNext",
+            types: ["demo"],
+            noEmit: true,
+          },
+          include: ["src"],
+        }),
+        "/workspace/src/index.ts": "export const n: string = DEMO;\n",
+      },
+      [
+        { name: "typescript", version: "6.0.3", files: await typescript603Files() },
+        {
+          name: "@types/demo",
+          version: "1.0.0",
+          files: [
+            { path: "package.json", data: JSON.stringify({ name: "@types/demo", version: "1.0.0" }) },
+            { path: "index.d.ts", data: "declare const DEMO: string;\n" },
+          ],
+        },
+      ],
+    );
+    expect(await fs.exists("/workspace/node_modules/typescript/lib/_tsc.js")).toBe(false);
+    expect(await fs.exists("/workspace/node_modules/@types/demo/index.d.ts")).toBe(false);
+    const listed = await bridge.call("readdir", { path: "/workspace/node_modules/typescript/lib" });
+    expect(listed.entries?.map((entry) => entry.name)).toEqual(expect.arrayContaining(["_tsc.js", "lib.d.ts", "lib.es2022.d.ts"]));
+    const types = await bridge.call("readdir", { path: "/workspace/node_modules/@types/demo" });
+    expect(types.entries?.map((entry) => entry.name)).toEqual(expect.arrayContaining(["index.d.ts", "package.json"]));
+    const scoped = await bridge.call("readdir", { path: "/workspace/node_modules" });
+    expect(scoped.entries?.map((entry) => entry.name)).toEqual(expect.arrayContaining(["typescript", "@types"]));
+
+    const result = await runTscJob(
+      bridge,
+      { compilerPath: COMPILER, args: ["--noEmit"], cwd: "/workspace", env: {} },
+      (input) => runTscCompiler(input, compileCompiler(input.compilerSource ?? "") as never),
+    );
+    expect(result.exitCode, result.stderr + result.stdout).toBe(0);
+
+    const command = await tscCommand(["--noEmit"], { fs, cwd: "/workspace", env: {} }, {
+      env: {
+        PACKAGES: bucket,
+        MJOLNIR: {
+          ...binding([]),
+          runTsc: async (request) =>
+            runTscJob(request.bridge as typeof bridge, request, (input) =>
+              runTscCompiler(input, compileCompiler(input.compilerSource ?? "") as never),
+            ),
+        },
+      },
+      registry: "https://registry.npmjs.org",
+      runnerSource: "",
+      workerCommands: new Set(),
+    });
+    expect(command.exitCode, command.stderr + command.stdout).toBe(0);
+    expect(manifest.roots[0]?.entries.some((entry) => entry.path === "node_modules/typescript")).toBe(true);
+  }, 90000);
 
   it("finds the JS compiler under node_modules", async () => {
     const { fs } = await workspaceWithTypescript({}, { lib: false });

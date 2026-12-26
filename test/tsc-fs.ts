@@ -1,12 +1,17 @@
 import { execFile } from "node:child_process";
 import { mkdir, readdir, readFile, rename, rm, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { promisify } from "node:util";
 
 import { InMemoryFs } from "just-bash";
 
+import { integrityOf } from "../src/node/integrity.js";
 import { createLiveFs } from "../src/node/live-fs.js";
+import type { MountManifest } from "../src/node/manifest.js";
+import { npmCi } from "../src/node/npm-ci.js";
 import type { FsBridge } from "../src/node/promise-fs.js";
+import type { PackageBucket } from "../src/node/r2.js";
+import { packTarGz } from "../src/node/tar.js";
 import { memoryBucket } from "./memory-bucket.js";
 
 const execFileAsync = promisify(execFile);
@@ -96,6 +101,75 @@ async function copyLib(pkgRoot: string, files: Record<string, string>): Promise<
         }
       }
     }
+  }
+}
+
+/** Install packages into the R2 cache. `ctx.fs` does not receive package bytes. */
+export async function workspaceWithR2Packages(
+  extra: Record<string, string>,
+  packages: Array<{ name: string; version: string; files: Array<{ path: string; data: string }> }>,
+): Promise<{ fs: InMemoryFs; bridge: FsBridge; bucket: PackageBucket; manifest: MountManifest }> {
+  const archives = new Map<string, { bytes: Uint8Array; integrity: string }>();
+  const lockPackages: Record<string, { version: string; resolved: string; integrity: string; bin?: Record<string, string> }> = {};
+  for (const pkg of packages) {
+    const bytes = await packTarGz(
+      pkg.files.map((file) => ({ name: `package/${file.path}`, data: new TextEncoder().encode(file.data) })),
+    );
+    const integrity = integrityOf(bytes);
+    const resolved = `https://registry.example/${pkg.name.replace("/", "-")}.tgz`;
+    archives.set(resolved, { bytes, integrity });
+    lockPackages[`node_modules/${pkg.name}`] = {
+      version: pkg.version,
+      resolved,
+      integrity,
+      ...(pkg.name === "typescript" ? { bin: { tsc: "bin/tsc" } } : {}),
+    };
+  }
+  const fs = new InMemoryFs({
+    "/workspace/package.json": JSON.stringify({ name: "app", version: "1.0.0" }),
+    "/workspace/package-lock.json": JSON.stringify({
+      name: "app",
+      version: "1.0.0",
+      lockfileVersion: 3,
+      packages: {
+        "": { name: "app", version: "1.0.0" },
+        ...lockPackages,
+      },
+    }),
+    ...extra,
+  });
+  const bucket = memoryBucket();
+  const installed = await npmCi({
+    fs,
+    bucket,
+    cwd: "/workspace",
+    fetch: async (url) => {
+      const hit = archives.get(String(url));
+      if (!hit) return new Response("missing", { status: 404 });
+      return new Response(hit.bytes);
+    },
+  });
+  const live = createLiveFs({ fs, bucket, manifest: installed.manifest });
+  return { fs, bridge: live, bucket, manifest: installed.manifest };
+}
+
+export async function typescript603Files(): Promise<Array<{ path: string; data: string }>> {
+  const root = await typescript603Root();
+  const files: Array<{ path: string; data: string }> = [];
+  await collectFiles(root, root, files);
+  return files;
+}
+
+async function collectFiles(
+  root: string,
+  dir: string,
+  files: Array<{ path: string; data: string }>,
+): Promise<void> {
+  for (const name of await readdir(dir)) {
+    const full = join(dir, name);
+    const info = await stat(full);
+    if (info.isDirectory()) await collectFiles(root, full, files);
+    else files.push({ path: relative(root, full).split("\\").join("/"), data: await readFile(full, "utf8") });
   }
 }
 

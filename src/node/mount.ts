@@ -119,8 +119,9 @@ export function listMountChildren(manifest: MountManifest, directory: string): s
   const { root, rel } = located;
   const prefix = rel ? `${rel}/` : "";
   const consider = (childPath: string) => {
-    if (!childPath.startsWith(prefix)) return;
-    const rest = childPath.slice(prefix.length);
+    if (prefix && !childPath.startsWith(prefix)) return;
+    if (!prefix && !childPath) return;
+    const rest = prefix ? childPath.slice(prefix.length) : childPath;
     const name = rest.split("/")[0];
     if (name) names.add(name);
   };
@@ -132,6 +133,65 @@ export function listMountChildren(manifest: MountManifest, directory: string): s
     for (const name of Object.keys(entry.bins)) consider(posix.join(binDir, name));
   }
   return [...names].sort();
+}
+
+export interface MountDirent {
+  name: string;
+  kind: "file" | "dir" | "symlink";
+}
+
+/**
+ * Children of one mount directory, including files inside an R2 package.
+ * The install manifest only names package roots; `meta.json` names the
+ * files and nested directories those packages contain.
+ */
+export async function listMountDirectory(
+  bucket: PackageBucket,
+  manifest: MountManifest,
+  directory: string,
+): Promise<MountDirent[]> {
+  const full = normalizeAbs(directory);
+  const names = new Map<string, MountDirent["kind"]>();
+  for (const name of listMountChildren(manifest, full)) {
+    const child = resolveMount(manifest, posix.join(full, name));
+    if (!child) {
+      names.set(name, "dir");
+      continue;
+    }
+    if (child.linkPath || child.kind === "symlink") {
+      names.set(name, "symlink");
+      continue;
+    }
+    const stated = await statMount(bucket, child);
+    names.set(name, stated.kind === "symlink" ? "symlink" : stated.kind === "dir" ? "dir" : "file");
+  }
+
+  const hit = resolveMount(manifest, full);
+  if (hit?.integrity && !hit.linkPath) {
+    const stated = await statMount(bucket, hit);
+    if (stated.kind === "dir") {
+      const meta = await readMeta(bucket, hit.integrity);
+      const inner = hit.inner ?? "";
+      const prefix = inner ? `${inner}/` : "";
+      for (const entry of meta?.entries ?? []) {
+        if (inner && entry.path !== inner && !entry.path.startsWith(prefix)) continue;
+        const rest = !inner ? entry.path : entry.path === inner ? "" : entry.path.slice(prefix.length);
+        if (!rest) continue;
+        const slash = rest.indexOf("/");
+        const name = slash < 0 ? rest : rest.slice(0, slash);
+        if (!name) continue;
+        if (slash >= 0) {
+          if (!names.has(name)) names.set(name, "dir");
+        } else {
+          names.set(name, entry.kind);
+        }
+      }
+    }
+  }
+
+  return [...names.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : 1))
+    .map(([name, kind]) => ({ name, kind }));
 }
 
 /** Fill in kind, mode, size, and symlink target from the cached package metadata. */

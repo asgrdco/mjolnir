@@ -5,7 +5,7 @@ import {
   type ManifestStorage,
   type MountManifest,
 } from "./manifest.js";
-import { listMountChildren, readMountFile, resolveMount, statMount } from "./mount.js";
+import { listMountDirectory, readMountFile, resolveMount, statMount } from "./mount.js";
 import { posix } from "./paths.js";
 import type { PackageBucket } from "./r2.js";
 
@@ -84,23 +84,22 @@ export function createPackageMount(deps: {
     async readdir(path: string) {
       const current = await manifest();
       const rel = mountRelative(path);
-      const names = listMountChildren(current, absoluteOf(rel));
-      if (!names.length && rel !== "") {
+      const entries = await listMountDirectory(deps.bucket, current, absoluteOf(rel));
+      if (!entries.length && rel !== "") {
         const hit = resolveMount(current, absoluteOf(rel));
         if (!hit) return null;
       }
       const stamp = now();
       const out = [];
-      for (const name of names) {
-        const child = resolveMount(current, absoluteOf(rel ? `${rel}/${name}` : name));
+      for (const entry of entries) {
+        const child = resolveMount(current, absoluteOf(rel ? `${rel}/${entry.name}` : entry.name));
         const stated = child ? await statMount(deps.bucket, child) : null;
-        const isDir = !stated || stated.kind === "dir" || (stated.kind === "symlink" && stated.linkPath !== undefined && !stated.inner);
         out.push({
-          name,
-          type: isDir ? ("dir" as const) : ("file" as const),
+          name: entry.name,
+          type: entry.kind === "dir" ? ("dir" as const) : ("file" as const),
           size: stated?.size ?? 0,
           mtime: stamp,
-          mode: (stated?.mode ?? 0o755) & 0o777,
+          mode: (stated?.mode ?? (entry.kind === "dir" ? 0o755 : 0o644)) & 0o777,
         });
       }
       return out;

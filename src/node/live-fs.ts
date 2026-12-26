@@ -1,7 +1,7 @@
 import type { HostFs } from "./host-fs.js";
 import { FS_MESSAGE_BYTES } from "./limits.js";
 import type { MountManifest } from "./manifest.js";
-import { readMountFile, resolveMount, statMount } from "./mount.js";
+import { listMountDirectory, readMountFile, resolveMount, statMount } from "./mount.js";
 import { normalizeAbs, posix } from "./paths.js";
 import type { PackageBucket } from "./r2.js";
 
@@ -231,15 +231,8 @@ async function list(options: Parameters<typeof createLiveFs>[0], path: string): 
       names.set(name, st.isSymbolicLink ? "symlink" : st.isDirectory ? "dir" : "file");
     }
   }
-  for (const root of options.manifest.roots) {
-    for (const entry of root.entries) {
-      const full = posix.join(root.dir, entry.path);
-      if (posix.dirname(full) !== path) continue;
-      names.set(posix.basename(full), entry.link ? "symlink" : "dir");
-      if (entry.bins && posix.join(root.dir, posix.dirname(entry.path), ".bin") === path) {
-        for (const bin of Object.keys(entry.bins)) names.set(bin, "symlink");
-      }
-    }
+  for (const entry of await listMountDirectory(options.bucket, options.manifest, path)) {
+    names.set(entry.name, entry.kind);
   }
   if (!names.size && !(await options.fs.exists(path)) && !resolveMount(options.manifest, path)) {
     throw errno("ENOENT", path);
