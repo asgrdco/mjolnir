@@ -86,7 +86,7 @@ describe("assembleMjolnir", () => {
     for (const name of ["git", "curl", "jq", "python", "python3", "gh", "cat"]) {
       expect(plan.workerCommands.has(name), name).toBe(true);
     }
-    for (const name of ["npm", "npx", "node"]) expect(plan.workerCommands.has(name), name).toBe(true);
+    for (const name of ["npm", "npx", "node", "tsc"]) expect(plan.workerCommands.has(name), name).toBe(true);
   });
 
   it("requires the R2 package bucket when node commands stay on the worker", () => {

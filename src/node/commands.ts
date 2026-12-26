@@ -41,6 +41,13 @@ export interface MjolnirNodeBinding {
   }>;
   exec(command: string, options: { cwd?: string; env?: Record<string, string>; backend?: string }): Promise<CommandResult>;
   runNode(request: { modules: Record<string, string>; input: RunInput; bridge?: unknown }): Promise<RunResult>;
+  runTsc?(request: {
+    compilerPath: string;
+    args: string[];
+    cwd: string;
+    env: Record<string, string>;
+    bridge?: unknown;
+  }): Promise<{ stdout: string; stderr: string; exitCode: number }>;
   setManifest(manifest: MountManifest): Promise<void>;
 }
 

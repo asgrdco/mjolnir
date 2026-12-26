@@ -122,17 +122,18 @@ There is no published default URL for `gh.wasm`. You build it and host it (next 
 
 ## Customising commands
 
-The worker shell always has just-bash's core commands (`cat`, `grep`, `sed`, `awk`, `ls`, …), the shell builtins just-bash implements (`cd`, `export`, `test`, …), and the host commands `git`, `assets`, and `artifacts`. On top of that, mjolnir loads the `curl`, `jq`, and `python` groups from `@cloudflare/computer/shell/*`, and registers `gh`, `npm`, `npx`, and `node`.
+The worker shell always has just-bash's core commands (`cat`, `grep`, `sed`, `awk`, `ls`, …), the shell builtins just-bash implements (`cd`, `export`, `test`, …), and the host commands `git`, `assets`, and `artifacts`. On top of that, mjolnir loads the `curl`, `jq`, and `python` groups from `@cloudflare/computer/shell/*`, and registers `gh`, `npm`, `npx`, `node`, and `tsc`.
 
 ```ts
 createMjolnir({
   // ...
   commands: {
     // Drop a default. `python` and `python3` are one feature: removing
-    // either drops both. `npm`, `npx`, and `node` are one feature too.
+    // either drops both. `npm`, `npx`, `node`, and `tsc` are one feature too.
     remove: ["python"],
     // Names implemented by `add`. These win over `remove`.
     worker: ["ffmpeg"],
+    // `npm`, `npx`, `node`, and `tsc` drop together when any one of them is removed.
     add: [
       {
         // Replaces the empty hook the shell calls after `gh`.
@@ -164,9 +165,9 @@ Modules in the loader table are source strings. They cannot import npm packages 
 
 `shell` and `containerOptions` forward the other backend fields (`loaderId`, `ignore`, `launch`, `instance`, …). `workspace` forwards the other workspace fields (`mounts`, and so on).
 
-## `npm`, `npx`, and `node`
+## `npm`, `npx`, `node`, and `tsc`
 
-These run in the worker shell. `node: false`, or `commands.remove` of any one of `npm`, `npx`, or `node`, drops all three and the router sends them to the container. `exec(command, { backend: "container" })` forces one script onto the container without changing the default.
+These run in the worker shell. `node: false`, or `commands.remove` of any one of `npm`, `npx`, or `node`, drops `npm`, `npx`, `node`, and `tsc` and the router sends them to the container. `exec(command, { backend: "container" })` forces one script onto the container without changing the default.
 
 `npm ci` is the only install command. `npm install` is not implemented; use the container for that. `npm ci` reads `package-lock.json` (lockfileVersion 2 or 3), fetches any tarball the lockfile names that is not already in the R2 cache, checks the lockfile integrity against the gzipped tarball, and stores the extracted package. It does not copy package bytes into the workspace, and it does not run lifecycle scripts (`preinstall`, `install`, `postinstall`). Those scripts often need a compiler; run `npm ci` on the container when you need them.
 
@@ -230,7 +231,22 @@ The worker's outbound is the worker's default `fetch`. This workerd cannot use a
 | `child_process` | `exec` goes back through the shell router. `execSync` and `spawnSync` throw `ENOSYS`. |
 | `path`, `os`, `buffer`, `events`, `stream`, `util`, `url`, `assert`, `zlib`, `crypto`, `tls`, `http`, `https` | The Workers `nodejs_compat` implementations, with the same `tls.rootCertificates` and `X509Certificate` fallbacks as before. |
 
-`registerWorkerCli` is the hook for a later worker-side handler for a specific bin (`tsc`, `vitest`, `biome`). A handler that returns a result finishes the invocation. Returning `null` continues with the graph walk. No such handler is registered yet.
+`registerWorkerCli` is the hook for a worker-side handler for a specific bin. `tsc` registers itself. A handler that returns a result finishes the invocation. Returning `null` continues with the graph walk. `vitest` and `biome` are not registered yet.
+
+### `tsc`
+
+Bare `tsc`, `npx tsc`, `npx tsc6`, and `npm run` scripts whose first word is `tsc` stay on the worker when the workspace has a JavaScript compiler at `node_modules/typescript/lib/_tsc.js` (TypeScript 5.7 through 6.x, including 6.0.3). TypeScript 7 ships a native binary and has no `_tsc.js`, so that install falls back to the container.
+
+The generic `node` path cannot run `tsc`: the compiler uses synchronous `fs`, and Dynamic Workers reject `eval` and `new Function`. The worker loads `_tsc.js` as its own module (about 6.2 MiB) with an in-memory `fs`. The host preloads workspace files, TypeScript `lib.*.d.ts`, and `node_modules` listings plus `package.json` / `.d.ts` files. Those listings come from the R2 package `meta.json`, so `typescript/lib`, `@types/*`, and dependency files are visible even though `npm ci` never copies package bytes into the workspace. If the compiler stats or reads a path that was not loaded, the host fetches it when it exists and re-runs, up to three rounds. Outputs (`.js`, `.d.ts`, `.map`, `.tsbuildinfo`, `tsconfig.json` from `--init`) are written back afterwards. `/workspace/node_modules` stays read-only; a write there fails with `EROFS`.
+
+These modes fall back to the container instead of failing:
+
+- `--watch` / `-w`, `--watchFile`, `--watchDirectory`
+- `--generateTrace`, `--generateCpuProfile`
+- `tsconfig` `watchOptions` or `compilerOptions.plugins`
+- no JavaScript `_tsc.js` (compiler missing, or TypeScript 7+)
+
+`--version`, `--noEmit`, `-p`, emit, `incremental`, `extends`, NodeNext resolution, `-b`, `--showConfig`, `--listFilesOnly`, `--init`, and non-zero exit codes on type errors stay on the worker.
 
 Not supported on the worker, and documented so a script can fail loudly instead of half-working:
 
@@ -307,7 +323,7 @@ A script stays on the worker when every command word is a static literal in `wor
 | `bash -c`, `sh -c`, or `eval` hides a script that itself needs the container | `bash -lc 'make test'` | `unsupported-command` |
 | just-bash cannot parse it | an unmatched quote | `parse-error` |
 
-`env`, `timeout`, `xargs`, `exec`, `command`, and `builtin` are unwrapped far enough to see the command they run. `command -v make` counts as `make`, because the worker would otherwise report it missing. `time make test` is just `make` (the parser drops `time`). `npm`, `npx`, and `node` are in the worker set unless you opt out, so `npm test` stays on the worker; the script body is routed again from inside `npm run`.
+`env`, `timeout`, `xargs`, `exec`, `command`, and `builtin` are unwrapped far enough to see the command they run. `command -v make` counts as `make`, because the worker would otherwise report it missing. `time make test` is just `make` (the parser drops `time`). `npm`, `npx`, `node`, and `tsc` are in the worker set unless you opt out, so `npm test` stays on the worker; the script body is routed again from inside `npm run`.
 
 `commands.worker` and `exec(command, { backend: "worker" \| "container" })` are the escape hatches. Forcing `"worker"` does not make just-bash grow a new binary; it only skips the router.
 
@@ -400,6 +416,8 @@ Routing (including mixed pipelines, wrappers, `bash -c`, dynamic words, parse er
 
 `npm ci` is tested with a fake registry and an in-memory R2: a missing tarball is fetched, its integrity is checked, a second run does not fetch it again, a mismatch stores nothing, and the read-only mount serves the file without copying it into the workspace. An emulated `node` runs an `fs/promises` script (`writeFile`, `readFile`, `appendFile`, `mkdir`, `readdir`, `rename`, `symlink`, `readlink`, `lstat`, `realpath`, `access`, `open` / `read`, `chmod`, `copyFile`, `rm`, and `EROFS` on the mount) against that workspace. A second read sees a write made from outside the process, and a file larger than 1 MiB is read in ranges. The preflight sends `require("fs")`, `import "node:fs"`, a local dependency, a `node_modules` dependency, and a dynamic `require` or `import` to the container, and `node` does that before the worker starts. A Miniflare Worker Loader runs the same runtime: the write is visible immediately, the mount write is `EROFS`, and the second read sees the parent's update. `process.exit` codes, `child_process.exec` routed through the shell, `spawnSync` returning `ENOSYS`, `npm run` bin rewriting, container fallback, and `npx` from the cache are covered the same way.
 
+TypeScript 6.0.3 is compiled in-process against the in-memory `fs` (`--version`, `--noEmit`, emit, incremental, `extends`, NodeNext, `@types`, untyped packages, `-b`, `--showConfig`, `--listFilesOnly`, `--init`, type errors) and again inside Miniflare's Worker Loader. Watch, missing `_tsc.js`, `npx tsc`, `npm run`, bare `tsc`, and `tsc` against an R2-mounted `node_modules` that is not materialized in the workspace are covered as well.
+
 The workerd binary shipped with the installed Miniflare accepts compatibility dates through `2025-12-10`, so that test pins the date there. `createMjolnir`'s `runNode` uses `2026-06-17`, matching the example worker. A real container and a running `computerd` are not part of the test run.
 
 ## Limitations
@@ -408,6 +426,7 @@ The workerd binary shipped with the installed Miniflare accepts compatibility da
 - `python` on the worker is `@cloudflare/computer`'s just-bash python, not the image's CPython. Remove `python` when a script needs the system interpreter or native modules; it then runs in the container.
 - Worker `npm ci` does not run install scripts and does not copy `node_modules` into the workspace. The container does not see the read-only mount. Remove `npm` (or pass `node: false`) when a script needs the image's npm.
 - `node` on the worker is the Dynamic Worker runtime described above, not the image's Node binary. The module graph stops at 60 MiB. Sync `child_process` is `ENOSYS`.
+- Worker `tsc` runs the JavaScript compiler only. Watch mode, tracing, CPU profiles, tsconfig plugins, and TypeScript 7's native binary go to the container. The container still cannot see the read-only `node_modules` mount.
 - `git` on the worker is the workspace git client (clone, status, diff, log, and the rest of that CLI), not a git binary. Removing `git` sends it to the container's git.
 - `gh` on the worker cannot spawn git, log in through a browser, or run extensions. See the [wasm README](https://github.com/asgrdco/gh-cli/blob/trunk/wasm/README.md).
 - Files outside `/workspace`, and paths matched by `containerOptions.ignore`, are not shared.

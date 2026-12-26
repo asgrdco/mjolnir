@@ -102,7 +102,7 @@ export interface CommandCustomization {
     jq?: ShellModuleGroup | false;
     python?: ShellModuleGroup | false;
     gh?: ShellModuleGroup | false;
-    /** `false` drops `npm`, `npx`, and `node` together. */
+    /** `false` drops `npm`, `npx`, `node`, and `tsc` together. */
     node?: ShellModuleGroup | false;
   };
 }

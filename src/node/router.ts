@@ -6,6 +6,10 @@ import { NODE_FS_HOST } from "./limits.js";
 import { saveManifest, type ManifestHolder, type ManifestStorage, type MountManifest } from "./manifest.js";
 import type { FsResponse } from "./promise-fs.js";
 import type { RunInput, RunResult } from "./runtime.js";
+import { runTscJob } from "./tsc-job.js";
+import { buildTscLauncher } from "./tsc-launcher.js";
+import { wrapCompilerModule, type TscRunInput, type TscRunResult } from "./tsc-runtime.js";
+import { tscRunnerSource } from "./generated/tsc-runner-source.js";
 
 interface WorkerCode {
   compatibilityDate: string;
@@ -88,6 +92,82 @@ export class MjolnirRouter extends RpcTarget {
 
   async setManifest(manifest: MountManifest): Promise<void> {
     await saveManifest(this.deps.holder, this.deps.storage, manifest);
+  }
+
+  async runTsc(request: {
+    compilerPath: string;
+    args: string[];
+    cwd: string;
+    env: Record<string, string>;
+    bridge?: unknown;
+  }): Promise<RunResult> {
+    const token = crypto.randomUUID();
+    const bridge = request.bridge as NodeBridge | undefined;
+    if (!bridge) {
+      return { exitCode: 1, stdout: "", stderr: "tsc: filesystem bridge is missing\n" };
+    }
+    this.sessions.set(token, bridge);
+    try {
+      const result = await runTscJob(
+        bridge,
+        {
+          compilerPath: request.compilerPath,
+          args: request.args,
+          cwd: request.cwd,
+          env: request.env,
+        },
+        (input) => this.runTscWorker(token, input),
+      );
+      return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
+    } catch (error) {
+      return {
+        exitCode: 1,
+        stdout: "",
+        stderr: `tsc: ${error instanceof Error ? error.message : error}\n`,
+      };
+    } finally {
+      this.sessions.delete(token);
+    }
+  }
+
+  private async runTscWorker(token: string, input: TscRunInput): Promise<TscRunResult> {
+    let worker: WorkerStub | undefined;
+    try {
+      const outbound = await workerLoopback();
+      const host = `https://${NODE_FS_HOST}/fs?id=${encodeURIComponent(this.deps.durableObjectId)}`;
+      const code: WorkerCode = {
+        compatibilityDate: "2026-06-17",
+        compatibilityFlags: ["nodejs_compat"],
+        mainModule: "tsc-run.js",
+        modules: {
+          "tsc-runtime.js": { js: tscRunnerSource },
+          "tsc-run.js": { js: buildTscLauncher() },
+          "compiler.js": { js: wrapCompilerModule(input.compilerSource ?? "") },
+        },
+        globalOutbound: outbound,
+      };
+      worker = this.deps.loader.load
+        ? this.deps.loader.load(code)
+        : this.deps.loader.get(`mjolnir-tsc-${token}-${crypto.randomUUID()}`, () => code);
+      const response = await worker.getEntrypoint().fetch(
+        new Request("https://mjolnir.local/tsc", {
+          method: "POST",
+          body: JSON.stringify({
+            compilerPath: input.compilerPath,
+            args: input.args,
+            cwd: input.cwd,
+            env: input.env,
+            snapshot: input.snapshot,
+            token,
+            host,
+          }),
+        }),
+      );
+      const text = await response.text();
+      return JSON.parse(text) as TscRunResult;
+    } finally {
+      worker?.[Symbol.dispose]?.();
+    }
   }
 
   async runNode(request: { modules: Record<string, string>; input: RunInput; bridge?: unknown }): Promise<RunResult> {

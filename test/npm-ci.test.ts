@@ -139,6 +139,8 @@ describe("npm ci package cache", () => {
     expect(text).toContain("padStart");
     const listing = await mount.readdir("");
     expect(listing?.map((entry) => entry.name)).toEqual(expect.arrayContaining(["left-pad", ".bin"]));
+    const packageListing = await mount.readdir("left-pad");
+    expect(packageListing?.map((entry) => entry.name)).toEqual(expect.arrayContaining(["index.js", "package.json", "cli.js"]));
     expect(await loadManifest(holder, { get: async (key) => storage.get(key), put: async () => undefined })).toEqual(
       installed.manifest,
     );

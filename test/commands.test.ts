@@ -8,7 +8,7 @@ describe("buildWorkerCommands", () => {
     for (const name of ["cat", "grep", "sed", "awk", "git", "curl", "jq", "python", "python3", "gh", "assets", "artifacts", "cd", "echo"]) {
       expect(names.has(name), name).toBe(true);
     }
-    for (const name of ["npm", "npx", "node"]) {
+    for (const name of ["npm", "npx", "node", "tsc", "tsc6"]) {
       expect(names.has(name), name).toBe(true);
     }
     for (const name of ["js-exec", "file", "yq", "xan", "sqlite3", "html-to-markdown", "sudo"]) {
@@ -22,6 +22,7 @@ describe("buildWorkerCommands", () => {
       expect(names.has("npm"), removed).toBe(false);
       expect(names.has("npx"), removed).toBe(false);
       expect(names.has("node"), removed).toBe(false);
+      expect(names.has("tsc"), removed).toBe(false);
     }
   });
 
