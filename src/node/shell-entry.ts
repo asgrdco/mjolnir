@@ -1,5 +1,6 @@
 import { nodeCommand, npmCommand, npxCommand, type CommandCtx, type NodeDeps } from "./commands.js";
 import { runnerSource } from "./generated/runner-source.js";
+import { ensureTscHandler, tscCommand } from "./tsc-command.js";
 
 /**
  * Registered by the shell worker. `env` is the dynamic worker's bindings:
@@ -16,9 +17,12 @@ export function nodeCommands(
     runnerSource,
     workerCommands: new Set(workerCommands),
   };
+  ensureTscHandler();
   return [
     { name: "npm", execute: (args, ctx) => npmCommand(args, ctx, deps) },
     { name: "npx", execute: (args, ctx) => npxCommand(args, ctx, deps) },
     { name: "node", execute: (args, ctx) => nodeCommand(args, ctx, deps) },
+    { name: "tsc", execute: (args, ctx) => tscCommand(args, ctx, deps) },
+    { name: "tsc6", execute: (args, ctx) => tscCommand(args, ctx, deps) },
   ];
 }

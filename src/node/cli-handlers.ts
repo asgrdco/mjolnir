@@ -5,8 +5,8 @@ import type { CommandCtx, CommandResult, NodeDeps } from "./commands.js";
  * invocation, or `null` to continue with the generic graph walk and,
  * when that walk requires it, the container.
  *
- * Nothing is registered yet. `tsc`, `vitest`, and `biome` are the
- * intended first handlers.
+ * `tsc` registers itself from the node shell entry. `vitest` and `biome`
+ * are the intended next handlers.
  */
 export interface WorkerCliHandler {
   /** Bin names this handler claims, without a path. */
