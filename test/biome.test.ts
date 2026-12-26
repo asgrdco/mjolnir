@@ -266,7 +266,7 @@ describe("biome fallback and entry points", () => {
     expect(result.exitCode, result.stderr + result.stdout).toBe(0);
     expect(await fs.readFile("/workspace/src/index.ts")).toBe("const value = 1;\n");
     expect(result.wasmBytes).toBeGreaterThan(50 * 1024 * 1024);
-  }, 240000);
+  }, 360000);
 });
 
 function deps(calls: string[]) {

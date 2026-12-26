@@ -58,6 +58,13 @@ export interface MjolnirNodeBinding {
     changedOnly: boolean;
     bridge?: unknown;
   }): Promise<{ stdout: string; stderr: string; exitCode: number }>;
+  runGh?(request: {
+    args: string[];
+    cwd: string;
+    env: Record<string, string>;
+    stdinBase64?: string;
+    bridge?: unknown;
+  }): Promise<{ stdout: string; stderr: string; exitCode: number }>;
   setManifest(manifest: MountManifest): Promise<void>;
 }
 
