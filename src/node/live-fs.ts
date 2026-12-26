@@ -51,6 +51,8 @@ export function createLiveFs(options: {
   /** Test hook. Runs after a successful read, so the next read can observe an outside write. */
   afterRead?: (path: string) => Promise<void> | void;
 }): LiveFs {
+  /** Last ranged read. Sequential 1 MiB ranges of one large file reuse these bytes. */
+  let rangeCache: { path: string; data: Uint8Array } | null = null;
   return {
     async call(op, payload) {
       try {
@@ -63,12 +65,15 @@ export function createLiveFs(options: {
         if (MUTATIONS.has(op) && path && (await readonly(options, path, op))) {
           return err("EROFS", "read-only file system");
         }
+        if (MUTATIONS.has(op) || op === "rename") rangeCache = null;
         if (op === "rename" && typeof payload.to === "string" && (await readonly(options, normalizeAbs(payload.to), op))) {
           return err("EROFS", "read-only file system");
         }
         switch (op) {
           case "read":
-            return await read(options, path, payload);
+            return await read(options, path, payload, rangeCache, (next) => {
+              rangeCache = next;
+            });
           case "stat":
             return { stat: await statPath(options, path, payload.follow !== false) };
           case "lstat":
@@ -147,16 +152,23 @@ async function read(
   options: Parameters<typeof createLiveFs>[0],
   path: string,
   payload: Record<string, unknown>,
+  rangeCache: { path: string; data: Uint8Array } | null,
+  setRangeCache: (next: { path: string; data: Uint8Array } | null) => void,
 ): Promise<LiveResponse> {
-  const data = await readBytes(options, path);
   const ranged = payload.offset != null || payload.length != null;
+  const data = ranged && rangeCache?.path === path ? rangeCache.data : await readBytes(options, path);
+  if (ranged) setRangeCache({ path, data });
+  else setRangeCache(null);
   if (!ranged && data.byteLength > FS_MESSAGE_BYTES) {
     return err("ERR_FS_FILE_TOO_LARGE", `${path} is ${data.byteLength} bytes; open it and read a range`);
   }
   const offset = Math.max(0, Number(payload.offset ?? 0));
   const length = payload.length == null ? data.byteLength - offset : Math.max(0, Number(payload.length));
   const slice = data.subarray(offset, offset + length);
-  if (options.afterRead) await options.afterRead(path);
+  if (options.afterRead) {
+    setRangeCache(null);
+    await options.afterRead(path);
+  }
   return { dataBase64: Buffer.from(slice).toString("base64"), bytesRead: slice.byteLength, size: data.byteLength };
 }
 

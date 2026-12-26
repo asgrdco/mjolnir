@@ -109,6 +109,7 @@ const native = await mjolnir.exec("make test");
 | `gh` | enabled | `{ wasmURL, wasmExecSource? }`, or `false`. |
 | `packages` | required for node | R2 bucket for the shared npm cache. |
 | `node` | enabled | `{ registry? }`, or `false` to leave `npm` / `npx` / `node` on the container. |
+| `biome` | enabled with `node` | `{ globs?, changedOnly? }`, or `false` to leave `biome` on the container. |
 | `gh.wasmExecSource` | Go 1.27.5 `wasm_exec.js` | Replace this when `gh.wasm` was built with a different Go. |
 | `commands` | the defaults below | `remove`, `worker`, `add`, `override`. |
 | `shell` | | `id`, `loaderId`, `compatibilityDate`, `compatibilityFlags`, `egress`. |
@@ -122,18 +123,18 @@ There is no published default URL for `gh.wasm`. You build it and host it (next 
 
 ## Customising commands
 
-The worker shell always has just-bash's core commands (`cat`, `grep`, `sed`, `awk`, `ls`, …), the shell builtins just-bash implements (`cd`, `export`, `test`, …), and the host commands `git`, `assets`, and `artifacts`. On top of that, mjolnir loads the `curl`, `jq`, and `python` groups from `@cloudflare/computer/shell/*`, and registers `gh`, `npm`, `npx`, `node`, and `tsc`.
+The worker shell always has just-bash's core commands (`cat`, `grep`, `sed`, `awk`, `ls`, …), the shell builtins just-bash implements (`cd`, `export`, `test`, …), and the host commands `git`, `assets`, and `artifacts`. On top of that, mjolnir loads the `curl`, `jq`, and `python` groups from `@cloudflare/computer/shell/*`, and registers `gh`, `npm`, `npx`, `node`, `tsc`, and `biome`.
 
 ```ts
 createMjolnir({
   // ...
   commands: {
     // Drop a default. `python` and `python3` are one feature: removing
-    // either drops both. `npm`, `npx`, `node`, and `tsc` are one feature too.
+    // either drops both. `npm`, `npx`, `node`, `tsc`, and `biome` are one feature too.
     remove: ["python"],
     // Names implemented by `add`. These win over `remove`.
     worker: ["ffmpeg"],
-    // `npm`, `npx`, `node`, and `tsc` drop together when any one of them is removed.
+    // `npm`, `npx`, `node`, `tsc`, and `biome` drop together when any one of them is removed.
     add: [
       {
         // Replaces the empty hook the shell calls after `gh`.
@@ -165,9 +166,9 @@ Modules in the loader table are source strings. They cannot import npm packages 
 
 `shell` and `containerOptions` forward the other backend fields (`loaderId`, `ignore`, `launch`, `instance`, …). `workspace` forwards the other workspace fields (`mounts`, and so on).
 
-## `npm`, `npx`, `node`, and `tsc`
+## `npm`, `npx`, `node`, `tsc`, and `biome`
 
-These run in the worker shell. `node: false`, or `commands.remove` of any one of `npm`, `npx`, or `node`, drops `npm`, `npx`, `node`, and `tsc` and the router sends them to the container. `exec(command, { backend: "container" })` forces one script onto the container without changing the default.
+These run in the worker shell. `node: false`, or `commands.remove` of any one of `npm`, `npx`, or `node`, drops `npm`, `npx`, `node`, `tsc`, and `biome` and the router sends them to the container. `biome: false` drops only `biome`. `exec(command, { backend: "container" })` forces one script onto the container without changing the default.
 
 `npm ci` is the only install command. `npm install` is not implemented; use the container for that. `npm ci` reads `package-lock.json` (lockfileVersion 2 or 3), fetches any tarball the lockfile names that is not already in the R2 cache, checks the lockfile integrity against the gzipped tarball, and stores the extracted package. It does not copy package bytes into the workspace, and it does not run lifecycle scripts (`preinstall`, `install`, `postinstall`). Those scripts often need a compiler; run `npm ci` on the container when you need them.
 
@@ -231,7 +232,7 @@ The worker's outbound is the worker's default `fetch`. This workerd cannot use a
 | `child_process` | `exec` goes back through the shell router. `execSync` and `spawnSync` throw `ENOSYS`. |
 | `path`, `os`, `buffer`, `events`, `stream`, `util`, `url`, `assert`, `zlib`, `crypto`, `tls`, `http`, `https` | The Workers `nodejs_compat` implementations, with the same `tls.rootCertificates` and `X509Certificate` fallbacks as before. |
 
-`registerWorkerCli` is the hook for a worker-side handler for a specific bin. `tsc` registers itself. A handler that returns a result finishes the invocation. Returning `null` continues with the graph walk. `vitest` and `biome` are not registered yet.
+`registerWorkerCli` is the hook for a worker-side handler for a specific bin. `tsc` and `biome` register themselves. A handler that returns a result finishes the invocation. Returning `null` continues with the graph walk. `vitest` is not registered yet.
 
 ### `tsc`
 
@@ -247,6 +248,33 @@ These modes fall back to the container instead of failing:
 - no JavaScript `_tsc.js` (compiler missing, or TypeScript 7+)
 
 `--version`, `--noEmit`, `-p`, emit, `incremental`, `extends`, NodeNext resolution, `-b`, `--showConfig`, `--listFilesOnly`, `--init`, and non-zero exit codes on type errors stay on the worker.
+
+### `biome`
+
+Bare `biome`, `npx biome`, `npx @biomejs/biome`, and `npm run` scripts whose first word is `biome` stay on the worker when the workspace has `@biomejs/wasm-bundler` (verified on 2.6.12). The generic `node` path cannot run the Biome CLI: it launches a native binary.
+
+`WebAssembly.compile` and `new WebAssembly.Module` are disallowed in this workerd. The host reads `biome_wasm_bg.wasm` from `node_modules` (including the R2 mount) in 1 MiB ranges and passes those bytes to a Dynamic Worker as `{ wasm: ArrayBuffer }`. The loader delivers a precompiled `WebAssembly.Module`, and the worker instantiates it. The wasm is not bundled into the host Worker. On startup the module allocates about 75 MiB of the isolate's 128 MiB, so the snapshot is kept small.
+
+```ts
+createMjolnir({
+  // ...
+  biome: {
+    globs: ["**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts,json,jsonc,css,html}"],
+    changedOnly: true,
+  },
+});
+```
+
+`globs` defaults to the list above. `changedOnly` defaults to `true`: `format`, `lint`, and `check` with no paths run only on matching files whose SHA-256 differs from `/workspace/.mjolnir/biome-baseline.json`. A missing baseline treats every matching file as changed. After that run the baseline is updated. `biome ci` with no paths still scans every matching file. Explicit paths, or `.`, ignore the baseline. Only the targeted files plus `biome.json` / `biome.jsonc` (and relative `extends`) are loaded into the snapshot. `node_modules` is not walked.
+
+These modes fall back to the container instead of failing:
+
+- `--watch`, `--staged`, `--changed`, `--since`
+- daemon commands `start`, `stop`, `lsp-proxy`
+- `migrate` and other unsupported subcommands or flags
+- `@biomejs/wasm-bundler` is not installed
+
+`format`, `lint`, `check`, and `ci` stay on the worker, including `--write` / `--unsafe` where Biome supports them, explicit file or directory targets, diagnostics, and non-zero exit codes. `--write` writes modified files back asynchronously. `/workspace/node_modules` stays read-only. `init` and `--version` stay on the worker.
 
 Not supported on the worker, and documented so a script can fail loudly instead of half-working:
 
@@ -265,6 +293,8 @@ The container does not see `/workspace/node_modules`. `@cloudflare/computer`'s p
 ## `gh`
 
 `gh` is the [WebAssembly port](https://github.com/asgrdco/gh-cli/blob/trunk/wasm/README.md) of the GitHub CLI, registered through that repo's `@cloudflare/computer` integration (`ghShellModuleGroup`). The integration is vendored from commit `GH_CLI_COMMIT` (see `vendor/NOTICE.md`). The wasm binary is about 37 MB (about 8 MB gzip), which is too large to put in a Worker script, so the shell **fetches it**.
+
+This workerd also rejects `WebAssembly.compile` on those fetched bytes (`Wasm code generation disallowed by embedder`). The Worker Loader path used for Biome can help: the host can fetch `gh.wasm` and pass `{ wasm: ArrayBuffer }` into a Dynamic Worker, which receives a precompiled module and can `WebAssembly.instantiate` it. The current `gh` integration still compiles inside the shell isolate, so that change is not part of this Biome work.
 
 Build it from a checkout of [asgrdco/gh-cli](https://github.com/asgrdco/gh-cli), with the Go toolchain in that repo's `go.mod` (`toolchain go1.27.5`):
 
@@ -323,7 +353,7 @@ A script stays on the worker when every command word is a static literal in `wor
 | `bash -c`, `sh -c`, or `eval` hides a script that itself needs the container | `bash -lc 'make test'` | `unsupported-command` |
 | just-bash cannot parse it | an unmatched quote | `parse-error` |
 
-`env`, `timeout`, `xargs`, `exec`, `command`, and `builtin` are unwrapped far enough to see the command they run. `command -v make` counts as `make`, because the worker would otherwise report it missing. `time make test` is just `make` (the parser drops `time`). `npm`, `npx`, `node`, and `tsc` are in the worker set unless you opt out, so `npm test` stays on the worker; the script body is routed again from inside `npm run`.
+`env`, `timeout`, `xargs`, `exec`, `command`, and `builtin` are unwrapped far enough to see the command they run. `command -v make` counts as `make`, because the worker would otherwise report it missing. `time make test` is just `make` (the parser drops `time`). `npm`, `npx`, `node`, `tsc`, and `biome` are in the worker set unless you opt out, so `npm test` stays on the worker; the script body is routed again from inside `npm run`.
 
 `commands.worker` and `exec(command, { backend: "worker" \| "container" })` are the escape hatches. Forcing `"worker"` does not make just-bash grow a new binary; it only skips the router.
 
@@ -418,6 +448,8 @@ Routing (including mixed pipelines, wrappers, `bash -c`, dynamic words, parse er
 
 TypeScript 6.0.3 is compiled in-process against the in-memory `fs` (`--version`, `--noEmit`, emit, incremental, `extends`, NodeNext, `@types`, untyped packages, `-b`, `--showConfig`, `--listFilesOnly`, `--init`, type errors) and again inside Miniflare's Worker Loader. Watch, missing `_tsc.js`, `npx tsc`, `npm run`, bare `tsc`, and `tsc` against an R2-mounted `node_modules` that is not materialized in the workspace are covered as well.
 
+Biome 2.6.12 is run in-process against `@biomejs/wasm-bundler` (`format --write`, lint diagnostics, `biome.json`, `init`, `--version`, changed-file glob detection) and again inside Miniflare's Worker Loader with the wasm passed as a precompiled module. R2-mounted `wasm-bundler` bytes, container fallback for `--watch` and a missing wasm package, `npx biome`, and `npm run` are covered as well.
+
 The workerd binary shipped with the installed Miniflare accepts compatibility dates through `2025-12-10`, so that test pins the date there. `createMjolnir`'s `runNode` uses `2026-06-17`, matching the example worker. A real container and a running `computerd` are not part of the test run.
 
 ## Limitations
@@ -427,6 +459,7 @@ The workerd binary shipped with the installed Miniflare accepts compatibility da
 - Worker `npm ci` does not run install scripts and does not copy `node_modules` into the workspace. The container does not see the read-only mount. Remove `npm` (or pass `node: false`) when a script needs the image's npm.
 - `node` on the worker is the Dynamic Worker runtime described above, not the image's Node binary. The module graph stops at 60 MiB. Sync `child_process` is `ENOSYS`.
 - Worker `tsc` runs the JavaScript compiler only. Watch mode, tracing, CPU profiles, tsconfig plugins, and TypeScript 7's native binary go to the container. The container still cannot see the read-only `node_modules` mount.
+- Worker `biome` runs `@biomejs/wasm-bundler`. Watch, VCS modes, the daemon, `migrate`, and a missing wasm package go to the container. Path-less `check` / `lint` / `format` default to changed matching files; pass `.` or set `biome.changedOnly: false` for a full scan.
 - `git` on the worker is the workspace git client (clone, status, diff, log, and the rest of that CLI), not a git binary. Removing `git` sends it to the container's git.
 - `gh` on the worker cannot spawn git, log in through a browser, or run extensions. See the [wasm README](https://github.com/asgrdco/gh-cli/blob/trunk/wasm/README.md).
 - Files outside `/workspace`, and paths matched by `containerOptions.ignore`, are not shared.

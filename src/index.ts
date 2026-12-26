@@ -11,6 +11,7 @@ export type {
   ContainerAlarmOutcome,
   ContainerBackendPassthrough,
   ContainerHostLike,
+  BiomeOptions,
   CreateMjolnirOptions,
   GhOptions,
   MjolnirExecOptions,
