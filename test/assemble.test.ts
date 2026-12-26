@@ -77,12 +77,18 @@ describe("assembleMjolnir", () => {
       ]),
     );
     const shell = plan.shell.commands.find((group) => group["shell.js"])?.["shell.js"]?.js ?? "";
-    expect(shell).toContain("ghCommand()");
+    expect(shell).toContain("ghCommand(this.env)");
     expect(shell).toContain("nodeCommands(this.env");
     expect(shell).toContain("shell-base.js");
     expect(plan.workspace.mounts).toHaveProperty(["/workspace/node_modules"]);
     const bootstrap = plan.shell.commands.find((group) => group["gh-bootstrap.js"])?.["gh-bootstrap.js"]?.js ?? "";
-    expect(bootstrap).toContain("https://example.invalid/gh.wasm");
+    expect(bootstrap).toContain("MJOLNIR.runGh");
+    expect(bootstrap).not.toContain("WebAssembly.compile");
+    expect(plan.gh).toEqual({
+      enabled: true,
+      wasmURL: "https://example.invalid/gh.wasm",
+      wasmExecSource: undefined,
+    });
     for (const name of ["git", "curl", "jq", "python", "python3", "gh", "cat"]) {
       expect(plan.workerCommands.has(name), name).toBe(true);
     }

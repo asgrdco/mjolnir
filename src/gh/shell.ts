@@ -1,22 +1,8 @@
-import { runtimeSources, wasmExecSource as defaultWasmExecSource } from "./generated.js";
-
 import type { ShellModuleGroup } from "../types.js";
-
-const SPECIFIERS: ReadonlyArray<readonly [string, string]> = [
-  ["./run.js", "./gh-run.js"],
-  ["./gofs.js", "./gh-gofs.js"],
-  ["./memfs.js", "./gh-memfs.js"],
-  ["./path.js", "./gh-path.js"],
-  ["./command.js", "./gh-command.js"],
-];
-
-const WRITE_SYNC =
-  "fs.writeSync(fd, new Uint8Array(this._inst.exports.mem.buffer, p, n));";
-const WRITE_SYNC_PATCHED =
-  "globalThis.fs.writeSync(fd, new Uint8Array(this._inst.exports.mem.buffer, p, n));";
+import { patchedWasmExec } from "./wasm-exec.js";
 
 export interface GhShellOptions {
-  /** URL the Dynamic Worker fetches. The binary is not bundled. */
+  /** URL the host fetches. The binary is not bundled. */
   wasmURL: string;
   /** Go `wasm_exec.js` that matches the compiler which produced the wasm. */
   wasmExecSource?: string;
@@ -41,6 +27,10 @@ export interface GhShellOptions {
  * `gh`. `mjolnir-user-commands.js` is the extension point: replace that
  * module to append more commands without dropping `gh`.
  *
+ * The shell command itself does not load wasm. It forwards the invocation
+ * to the host, which mints an on-demand Dynamic Worker with
+ * `{ wasm: ArrayBuffer }`.
+ *
  * Adapted from asgrdco/gh-cli `wasm/computer/src/shell.js`.
  */
 export function ghShellModuleGroup(
@@ -55,13 +45,7 @@ export function ghShellModuleGroup(
   if (includeGh && !options.wasmURL) {
     throw new Error("mjolnir: gh wasmURL is required");
   }
-  const wasmExecSource = options.wasmExecSource ?? defaultWasmExecSource;
-  if (includeGh && !wasmExecSource.includes(WRITE_SYNC)) {
-    throw new Error(
-      "mjolnir: wasm_exec.js does not contain the expected fs.writeSync call. " +
-        "Pass gh.wasmExecSource from the Go toolchain that built gh.wasm.",
-    );
-  }
+  if (includeGh) patchedWasmExec(options.wasmExecSource);
 
   const userHook = `
 export function extraCommands() {
@@ -75,7 +59,6 @@ export function extraCommands() {
     : "";
   const shell = includeGh
     ? `
-import "./gh-wasm-exec.js";
 import { ShellWorker as BaseShellWorker } from "./shell-base.js";
 import { ghCommand } from "./gh-bootstrap.js";
 import { extraCommands as userExtra } from "./mjolnir-user-commands.js";
@@ -83,7 +66,7 @@ ${nodeImport}
 export class ShellWorker extends BaseShellWorker {
   extraCommands(ws) {
     const extra = userExtra();
-    return [ghCommand(), ${nodeSpread} ...(Array.isArray(extra) ? extra : [])];
+    return [ghCommand(this.env), ${nodeSpread} ...(Array.isArray(extra) ? extra : [])];
   }
 }
 `
@@ -107,51 +90,143 @@ export class ShellWorker extends BaseShellWorker {
 
   if (!includeGh) return group;
 
-  const patchedExec = wasmExecSource.replace(WRITE_SYNC, WRITE_SYNC_PATCHED);
-  const bootstrap = `
-import { defineGhCommand } from "./gh-command.js";
-
-const wasmURL = ${JSON.stringify(options.wasmURL)};
-let wasmPromise;
-function loadWasm() {
-  if (!wasmPromise) {
-    wasmPromise = fetch(wasmURL).then(async (response) => {
-      if (!response.ok) {
-        throw new Error("failed to fetch gh.wasm: " + response.status + " " + wasmURL);
-      }
-      return new Uint8Array(await response.arrayBuffer());
-    });
-  }
-  return wasmPromise;
+  return {
+    ...group,
+    "gh-bootstrap.js": { js: ghBootstrapSource() },
+  };
 }
 
-export function ghCommand() {
+function ghBootstrapSource(): string {
+  return `
+import { RpcTarget } from "cloudflare:workers";
+
+function mapMissing(error) {
+  if (error && error.code) throw error;
+  const message = String(error && error.message ? error.message : error);
+  const wrapped = new Error(message);
+  if (/ENOENT|not found|no such file/i.test(message)) wrapped.code = "ENOENT";
+  else if (/EEXIST|already exists/i.test(message)) wrapped.code = "EEXIST";
+  else if (/ENOTDIR/i.test(message)) wrapped.code = "ENOTDIR";
+  else if (/EISDIR|is a directory/i.test(message)) wrapped.code = "EISDIR";
+  else if (/ENOTEMPTY/i.test(message)) wrapped.code = "ENOTEMPTY";
+  else wrapped.code = "EIO";
+  throw wrapped;
+}
+
+function bytesToBase64(bytes) {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(value) {
+  const binary = atob(value || "");
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+function envRecord(env) {
+  if (!env) return {};
+  if (env instanceof Map) return Object.fromEntries(env);
+  return { ...env };
+}
+
+function stdinBytes(stdin) {
+  if (stdin == null) return new Uint8Array();
+  if (stdin instanceof Uint8Array) return stdin;
+  if (typeof stdin === "string") {
+    const out = new Uint8Array(stdin.length);
+    for (let i = 0; i < stdin.length; i += 1) out[i] = stdin.charCodeAt(i) & 0xff;
+    return out;
+  }
+  return new Uint8Array();
+}
+
+class GhBridge extends RpcTarget {
+  constructor(fs) {
+    super();
+    this.fs = fs;
+  }
+
+  async call(op, payload) {
+    try {
+      const fs = this.fs;
+      const path = payload.path;
+      if (op === "stat") {
+        const info = await fs.stat(path);
+        const isDirectory = typeof info.isDirectory === "function" ? info.isDirectory() : !!info.isDirectory;
+        const isFile = typeof info.isFile === "function" ? info.isFile() : !!info.isFile;
+        const isSymbolicLink = typeof info.isSymbolicLink === "function" ? info.isSymbolicLink() : !!info.isSymbolicLink;
+        const mtime = info.mtime instanceof Date ? info.mtime.getTime() : info.mtimeMs || Date.now();
+        return { stat: { isDirectory, isFile: isFile || !isDirectory, isSymbolicLink, size: info.size || 0, mtimeMs: mtime } };
+      }
+      if (op === "readdir") {
+        const entries = await fs.readdir(path);
+        return { entries: entries.map((entry) => (typeof entry === "string" ? entry : entry.name)) };
+      }
+      if (op === "readFile") {
+        let data;
+        if (typeof fs.readFileBuffer === "function") data = await fs.readFileBuffer(path);
+        else data = await fs.readFile(path);
+        const bytes = data instanceof Uint8Array ? data : typeof data === "string" ? new TextEncoder().encode(data) : new Uint8Array(data);
+        return { dataBase64: bytesToBase64(bytes) };
+      }
+      if (op === "writeFile") {
+        await fs.writeFile(path, base64ToBytes(payload.dataBase64));
+        return { ok: true };
+      }
+      if (op === "mkdir") {
+        await fs.mkdir(path, { recursive: false });
+        return { ok: true };
+      }
+      if (op === "unlink") {
+        if (fs.rm) await fs.rm(path, { force: false });
+        else await fs.unlink(path);
+        return { ok: true };
+      }
+      if (op === "rmdir") {
+        if (fs.rm) await fs.rm(path, { recursive: false });
+        else await fs.rmdir(path);
+        return { ok: true };
+      }
+      if (op === "rename") {
+        if (fs.mv) await fs.mv(payload.from, payload.to);
+        else await fs.rename(payload.from, payload.to);
+        return { ok: true };
+      }
+      return { error: "ENOSYS", message: op };
+    } catch (error) {
+      try {
+        mapMissing(error);
+      } catch (mapped) {
+        return { error: mapped.code || "EIO", message: mapped.message || String(mapped) };
+      }
+    }
+  }
+}
+
+export function ghCommand(env) {
   return {
     name: "gh",
     async execute(args, ctx) {
-      const wasm = await loadWasm();
-      return defineGhCommand({ wasm }).execute(args, ctx);
+      if (!env || !env.MJOLNIR || typeof env.MJOLNIR.runGh !== "function") {
+        return { stdout: "", stderr: "gh: host router is missing\\n", exitCode: 1 };
+      }
+      const bridge = ctx?.fs ? new GhBridge(ctx.fs) : undefined;
+      const result = await env.MJOLNIR.runGh({
+        args,
+        cwd: ctx?.cwd || "/",
+        env: envRecord(ctx?.env),
+        stdinBase64: bytesToBase64(stdinBytes(ctx?.stdin)),
+        bridge,
+      });
+      return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
     },
   };
 }
 `;
-
-  return {
-    ...group,
-    "gh-wasm-exec.js": { js: `${patchedExec}\nexport {};\n` },
-    "gh-bootstrap.js": { js: bootstrap },
-    "gh-command.js": { js: rewriteSpecifiers(runtimeSources["command.js"] ?? "") },
-    "gh-run.js": { js: rewriteSpecifiers(runtimeSources["run.js"] ?? "") },
-    "gh-gofs.js": { js: rewriteSpecifiers(runtimeSources["gofs.js"] ?? "") },
-    "gh-memfs.js": { js: rewriteSpecifiers(runtimeSources["memfs.js"] ?? "") },
-    "gh-path.js": { js: rewriteSpecifiers(runtimeSources["path.js"] ?? "") },
-  };
-}
-
-function rewriteSpecifiers(source: string): string {
-  let out = source;
-  for (const [from, to] of SPECIFIERS) {
-    out = out.replaceAll(`from "${from}"`, `from "${to}"`);
-  }
-  return out;
 }

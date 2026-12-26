@@ -159,7 +159,7 @@ createMjolnir({
 });
 ```
 
-`add` groups are merged last, so a repeated module name replaces ours. Replacing `shell.js` replaces the subclass that registers `gh`. The original class is still available as `shell-base.js`, and `gh-bootstrap.js` exports `ghCommand()`, so a replacement can extend `BaseShellWorker` and call both.
+`add` groups are merged last, so a repeated module name replaces ours. Replacing `shell.js` replaces the subclass that registers `gh`. The original class is still available as `shell-base.js`, and `gh-bootstrap.js` exports `ghCommand(env)`, so a replacement can extend `BaseShellWorker` and call both.
 
 Modules in the loader table are source strings. They cannot import npm packages unless you also put that source in the group.
 
@@ -264,7 +264,7 @@ The container does not see `/workspace/node_modules`. `@cloudflare/computer`'s p
 
 ## `gh`
 
-`gh` is the [WebAssembly port](https://github.com/asgrdco/gh-cli/blob/trunk/wasm/README.md) of the GitHub CLI, registered through that repo's `@cloudflare/computer` integration (`ghShellModuleGroup`). The integration is vendored from commit `GH_CLI_COMMIT` (see `vendor/NOTICE.md`). The wasm binary is about 37 MB (about 8 MB gzip), which is too large to put in a Worker script, so the shell **fetches it**.
+`gh` is the [WebAssembly port](https://github.com/asgrdco/gh-cli/blob/trunk/wasm/README.md) of the GitHub CLI, registered through that repo's `@cloudflare/computer` integration (`ghShellModuleGroup`). The integration is vendored from commit `GH_CLI_COMMIT` (see `vendor/NOTICE.md`). The wasm binary is about 37 MB (about 8 MB gzip), which is too large to put in a Worker script, so the host **fetches it** on the first `gh` call and the Worker Loader compiles `{ wasm: ArrayBuffer }`. Isolates cannot call `WebAssembly.compile(bytes)` (`CompileError: Wasm code generation disallowed by embedder`); `import ghWasm from "./gh.wasm"` yields a compiled `WebAssembly.Module` that `WebAssembly.instantiate` can run. The binary is not bundled in the host Worker and is not loaded into the shell isolate.
 
 Build it from a checkout of [asgrdco/gh-cli](https://github.com/asgrdco/gh-cli), with the Go toolchain in that repo's `go.mod` (`toolchain go1.27.5`):
 
@@ -272,7 +272,7 @@ Build it from a checkout of [asgrdco/gh-cli](https://github.com/asgrdco/gh-cli),
 ./wasm/build.sh
 ```
 
-That writes `bin/gh.wasm` and a matching `wasm/computer/vendor/wasm_exec.js`. Host `bin/gh.wasm` somewhere the Dynamic Worker can `fetch` (R2 behind a public URL, a release asset, …). There is no default URL.
+That writes `bin/gh.wasm` and a matching `wasm/computer/vendor/wasm_exec.js`. Host `bin/gh.wasm` somewhere this worker can `fetch` (R2 behind a public URL, a release asset, …). There is no default URL.
 
 ```ts
 gh: {
@@ -284,7 +284,7 @@ gh: {
 
 The shipped `wasm_exec.js` is Go 1.27.5. It has to match the compiler that produced the wasm. Pass `gh.wasmExecSource` with the `wasm_exec.js` from that `GOROOT` (`lib/wasm/wasm_exec.js`, or `misc/wasm/wasm_exec.js` on older trees).
 
-Egress for the shell must allow that URL and `api.github.com`. The default `{ mode: "direct" }` does. Set `GH_TOKEN`, `GITHUB_TOKEN`, or `GH_ENTERPRISE_TOKEN` on `env`. There is no browser login and no keyring. `gh` does not shell out to `git`; clone and checkout stay on the workspace `git` command. Pipes to the shell `jq` replace `gh --jq`.
+The host must be able to fetch that URL. `gh` itself runs in an on-demand Dynamic Worker whose outbound is the host worker, so the worker's default `fetch` has to forward `mjolnir-node-fs` to the durable object (same hop as `node`) and send other outbound requests, including `api.github.com`, on to the network. The default `{ mode: "direct" }` shell egress still matters for `curl`. Set `GH_TOKEN`, `GITHUB_TOKEN`, or `GH_ENTERPRISE_TOKEN` on `env`. There is no browser login and no keyring. `gh` does not shell out to `git`; clone and checkout stay on the workspace `git` command. Pipes to the shell `jq` replace `gh --jq`.
 
 `gh: false` leaves `gh` off the worker. The router then sends `gh` to the container, which does not include this wasm build unless you add it to the image.
 
@@ -367,7 +367,7 @@ Build first: the example resolves `@asgrd/mjolnir` from `dist/`. `npm run dev` r
 
 **Compatibility.** `nodejs_compat` and `experimental` (the Worker Loader is experimental).
 
-**Worker Loader.** The shell is minted through this binding, and `node` compiles each script through the same binding.
+**Worker Loader.** The shell is minted through this binding, `node` compiles each script through the same binding, and `gh` loads `{ wasm: ArrayBuffer }` through it on demand.
 
 ```jsonc
 "worker_loaders": [{ "binding": "LOADER" }]
@@ -397,7 +397,7 @@ The image has to run `computerd`. [`example/Dockerfile`](example/Dockerfile) cop
 
 **Re-exports.** The worker entry must re-export `WorkspaceServiceProxy` and `WorkspaceProxy` from `@cloudflare/computer` so `ctx.exports` can build the shell and container loopbacks.
 
-**Egress.** Default is `{ mode: "direct" }` on both backends, so the shell can fetch `gh.wasm` and call `api.github.com`, and `curl` can leave the isolate. Lock it down with `shell.egress` / `containerOptions.egress` (`"none"` or `"http-gateway"`) when you do not want that. A gateway has to allow the wasm host as well as GitHub.
+**Egress.** Default is `{ mode: "direct" }` on both backends, so `curl` can leave the isolate. The host fetches `gh.wasm`; `gh` API calls leave the on-demand Dynamic Worker through the host worker's default `fetch`. Lock shell or container egress down with `shell.egress` / `containerOptions.egress` (`"none"` or `"http-gateway"`) when you do not want that. A gateway has to allow GitHub if container commands use `gh`.
 
 **Secrets.**
 
@@ -408,17 +408,19 @@ wrangler secret put GH_WASM_URL
 
 `GH_TOKEN` is the exec environment (also accepted: `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`). `GH_WASM_URL` is configuration for `gh.wasmURL`, not an exec variable; the example reads it from the environment and passes it into `createMjolnir`. Do not put the token in the command string. The AI SDK tool description says the same thing.
 
-**Fetch and alarm.** Forward `POST` upgrades on `/api` to `mjolnir.handleFetch`. Implement `alarm()` and call `mjolnir.onContainerAlarm()`, or the container will not be destroyed on the idle timer (the platform inactivity timeout is only a backstop).
+**Fetch and alarm.** Forward `POST` upgrades on `/api` to `mjolnir.handleFetch`. The worker's default `fetch` must also forward `https://mjolnir-node-fs/` to the durable object, and must `fetch(request)` for outbound calls that the `gh` Dynamic Worker sends through that same export (`api.github.com` and the rest of the GitHub API). The example treats a missing `request.cf` as that outbound hop. Implement `alarm()` and call `mjolnir.onContainerAlarm()`, or the container will not be destroyed on the idle timer (the platform inactivity timeout is only a backstop).
 
 ## What the tests cover
 
-Routing (including mixed pipelines, wrappers, `bash -c`, dynamic words, parse errors, and `npm` / `npx` / `node` staying on the worker), the default command set and customisation, the `gh` module group, AI SDK tool wiring, and the container idle lifecycle (start, reuse, reset, destroy, in-flight alarm) with fakes. Constructing `WorkerShellBackend` and `ContainerBackend` is checked against the installed package.
+Routing (including mixed pipelines, wrappers, `bash -c`, dynamic words, parse errors, and `npm` / `npx` / `node` staying on the worker), the default command set and customisation, the `gh` module group, host-side `gh.wasm` fetch caching, AI SDK tool wiring, and the container idle lifecycle (start, reuse, reset, destroy, in-flight alarm) with fakes. Constructing `WorkerShellBackend` and `ContainerBackend` is checked against the installed package.
 
 `npm ci` is tested with a fake registry and an in-memory R2: a missing tarball is fetched, its integrity is checked, a second run does not fetch it again, a mismatch stores nothing, and the read-only mount serves the file without copying it into the workspace. An emulated `node` runs an `fs/promises` script (`writeFile`, `readFile`, `appendFile`, `mkdir`, `readdir`, `rename`, `symlink`, `readlink`, `lstat`, `realpath`, `access`, `open` / `read`, `chmod`, `copyFile`, `rm`, and `EROFS` on the mount) against that workspace. A second read sees a write made from outside the process, and a file larger than 1 MiB is read in ranges. The preflight sends `require("fs")`, `import "node:fs"`, a local dependency, a `node_modules` dependency, and a dynamic `require` or `import` to the container, and `node` does that before the worker starts. A Miniflare Worker Loader runs the same runtime: the write is visible immediately, the mount write is `EROFS`, and the second read sees the parent's update. `process.exit` codes, `child_process.exec` routed through the shell, `spawnSync` returning `ENOSYS`, `npm run` bin rewriting, container fallback, and `npx` from the cache are covered the same way.
 
 TypeScript 6.0.3 is compiled in-process against the in-memory `fs` (`--version`, `--noEmit`, emit, incremental, `extends`, NodeNext, `@types`, untyped packages, `-b`, `--showConfig`, `--listFilesOnly`, `--init`, type errors) and again inside Miniflare's Worker Loader. Watch, missing `_tsc.js`, `npx tsc`, `npm run`, bare `tsc`, and `tsc` against an R2-mounted `node_modules` that is not materialized in the workspace are covered as well.
 
-The workerd binary shipped with the installed Miniflare accepts compatibility dates through `2025-12-10`, so that test pins the date there. `createMjolnir`'s `runNode` uses `2026-06-17`, matching the example worker. A real container and a running `computerd` are not part of the test run.
+A Miniflare Worker Loader also compiles a `{ wasm: ArrayBuffer }` module, instantiates it, and runs the `gh` worker entry with that compiled module. Runtime `WebAssembly.compile(bytes)` is rejected with `Wasm code generation disallowed by embedder`, so the test fails if `gh` falls back to compiling bytes. The same isolate reads and writes a workspace file through the `gh` filesystem bridge.
+
+The workerd binary shipped with the installed Miniflare accepts compatibility dates through `2025-12-10`, so that test pins the date there. `createMjolnir`'s `runNode` and `runGh` use `2026-06-17`, matching the example worker. A real container and a running `computerd` are not part of the test run.
 
 ## Limitations
 
