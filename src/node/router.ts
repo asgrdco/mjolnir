@@ -10,6 +10,10 @@ import { runTscJob } from "./tsc-job.js";
 import { buildTscLauncher } from "./tsc-launcher.js";
 import { wrapCompilerModule, type TscRunInput, type TscRunResult } from "./tsc-runtime.js";
 import { tscRunnerSource } from "./generated/tsc-runner-source.js";
+import { runBiomeJob, type BiomeWorkerPayload } from "./biome-job.js";
+import { buildBiomeLauncher } from "./biome-launcher.js";
+import { biomeRunnerSource } from "./generated/biome-runner-source.js";
+import type { BiomeRunResult } from "./biome-runtime.js";
 
 interface WorkerCode {
   compatibilityDate: string;
@@ -165,6 +169,90 @@ export class MjolnirRouter extends RpcTarget {
       );
       const text = await response.text();
       return JSON.parse(text) as TscRunResult;
+    } finally {
+      worker?.[Symbol.dispose]?.();
+    }
+  }
+
+  async runBiome(request: {
+    wasmPath: string;
+    gluePath: string;
+    version: string;
+    args: string[];
+    cwd: string;
+    globs: readonly string[];
+    changedOnly: boolean;
+    bridge?: unknown;
+  }): Promise<RunResult> {
+    const token = crypto.randomUUID();
+    const bridge = request.bridge as NodeBridge | undefined;
+    if (!bridge) {
+      return { exitCode: 1, stdout: "", stderr: "biome: filesystem bridge is missing\n" };
+    }
+    this.sessions.set(token, bridge);
+    try {
+      const result = await runBiomeJob(
+        bridge,
+        {
+          wasmPath: request.wasmPath,
+          gluePath: request.gluePath,
+          version: request.version,
+          args: request.args,
+          cwd: request.cwd,
+          globs: request.globs,
+          changedOnly: request.changedOnly,
+        },
+        (payload) => this.runBiomeWorker(token, payload),
+      );
+      return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
+    } catch (error) {
+      return {
+        exitCode: 1,
+        stdout: "",
+        stderr: `biome: ${error instanceof Error ? error.message : error}\n`,
+      };
+    } finally {
+      this.sessions.delete(token);
+    }
+  }
+
+  private async runBiomeWorker(token: string, payload: BiomeWorkerPayload): Promise<BiomeRunResult> {
+    let worker: WorkerStub | undefined;
+    try {
+      const outbound = await workerLoopback();
+      const code: WorkerCode = {
+        compatibilityDate: "2026-06-17",
+        compatibilityFlags: ["nodejs_compat"],
+        mainModule: "biome-run.js",
+        modules: {
+          "biome-runtime.js": { js: biomeRunnerSource },
+          "biome-run.js": { js: buildBiomeLauncher() },
+          "biome_wasm_bg.js": { js: payload.glueSource },
+          "biome_wasm_bg.wasm": { wasm: payload.wasm },
+        },
+        globalOutbound: outbound,
+      };
+      worker = this.deps.loader.load
+        ? this.deps.loader.load(code)
+        : this.deps.loader.get(`mjolnir-biome-${token}-${crypto.randomUUID()}`, () => code);
+      const response = await worker.getEntrypoint().fetch(
+        new Request("https://mjolnir.local/biome", {
+          method: "POST",
+          body: JSON.stringify({
+            command: payload.command,
+            write: payload.write,
+            unsafe: payload.unsafe,
+            cwd: payload.cwd,
+            version: payload.version,
+            files: payload.files,
+            targets: payload.targets,
+            configuration: payload.configuration,
+            configPath: payload.configPath,
+          }),
+        }),
+      );
+      const text = await response.text();
+      return JSON.parse(text) as BiomeRunResult;
     } finally {
       worker?.[Symbol.dispose]?.();
     }

@@ -78,7 +78,7 @@ export interface WorkerFeatureSelection {
   jq: boolean;
   python: boolean;
   gh: boolean;
-  /** `npm`, `npx`, `node`, and `tsc` are one feature. */
+  /** `npm`, `npx`, `node`, `tsc`, and `biome` are one feature. */
   node: boolean;
 }
 
@@ -123,6 +123,7 @@ export function buildWorkerCommands(commands?: CommandCustomization): Set<string
     names.add("npx");
     names.add("tsc");
     names.add("tsc6");
+    names.add("biome");
   }
 
   for (const name of commands?.remove ?? []) names.delete(name);

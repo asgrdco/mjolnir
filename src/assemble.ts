@@ -88,13 +88,21 @@ export function assembleMjolnir(options: CreateMjolnirOptions, modules: DefaultS
   const gh = readGh(options.gh);
   const ghEnabled = features.gh && gh.enabled;
   const nodeEnabled = features.node && options.node !== false;
+  const biomeEnabled = nodeEnabled && options.biome !== false;
   if (nodeEnabled && !options.packages) throw new Error(NODE_PACKAGES_ERROR);
   const registry = options.node ? (options.node.registry ?? defaultRegistry()) : defaultRegistry();
+  const biomeOption = biomeEnabled
+    ? {
+        globs: options.biome && typeof options.biome === "object" ? options.biome.globs : undefined,
+        changedOnly: options.biome && typeof options.biome === "object" ? options.biome.changedOnly : undefined,
+      }
+    : false;
   const holder = createManifestHolder();
   const removed = [
     ...(options.commands?.remove ?? []),
     ...(ghEnabled ? [] : ["gh"]),
     ...(nodeEnabled ? [] : ["npm", "npx", "node"]),
+    ...(biomeEnabled ? [] : ["biome"]),
   ];
   const workerCommands = buildWorkerCommands({ ...options.commands, remove: removed });
   const override = options.commands?.override ?? {};
@@ -114,7 +122,7 @@ export function assembleMjolnir(options: CreateMjolnirOptions, modules: DefaultS
         wasmURL,
         wasmExecSource: gh.wasmExecSource,
         includeGh: true,
-        node: nodeEnabled ? { registry, workerCommands: [...workerCommands] } : undefined,
+        node: nodeEnabled ? { registry, workerCommands: [...workerCommands], biome: biomeOption } : undefined,
       }),
     );
   } else {
@@ -122,7 +130,7 @@ export function assembleMjolnir(options: CreateMjolnirOptions, modules: DefaultS
       ghShellModuleGroup(modules.core, {
         wasmURL: "https://example.invalid/gh.wasm",
         includeGh: false,
-        node: nodeEnabled ? { registry, workerCommands: [...workerCommands] } : undefined,
+        node: nodeEnabled ? { registry, workerCommands: [...workerCommands], biome: biomeOption } : undefined,
       }),
     );
   }
