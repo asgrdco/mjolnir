@@ -12,12 +12,14 @@ See that repository's `LICENSE`.
 
 `src/gh/shell.ts` is adapted from `wasm/computer/src/shell.js` in the same commit.
 It registers `gh` on `@cloudflare/computer`'s `WorkerShellBackend` by replacing
-`shell.js` with a subclass. The wasm binary is not vendored.
+`shell.js` with a subclass. The wasm binary is not vendored. The host fetches
+it and the Worker Loader compiles `{ wasm: ArrayBuffer }` for an on-demand
+Dynamic Worker.
 
 ## Go wasm_exec.js
 
 `vendor/wasm/wasm_exec.js` is `lib/wasm/wasm_exec.js` from Go `go1.27.5`, the
-toolchain in gh-cli's `go.mod` (`toolchain go1.27.5`). The `gh` shell module
+toolchain in gh-cli's `go.mod` (`toolchain go1.27.5`). The `gh` worker
 patches `fs.writeSync` so writes go through `globalThis.fs`.
 
 License: BSD-3-Clause. Copyright 2018 The Go Authors.
