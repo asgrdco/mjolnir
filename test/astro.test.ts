@@ -1,0 +1,378 @@
+import { InMemoryFs } from "just-bash";
+import { describe, expect, it } from "vitest";
+
+import { assembleMjolnir, type DefaultShellModules } from "../src/assemble.js";
+import {
+  astroCommand,
+  ensureAstroHandler,
+  resetAstroHandlerForTests,
+  setAstroEnabled,
+} from "../src/node/astro-command.js";
+import { astroRootArg, projectNeedsAstroFallback, unsupportedAstroReason } from "../src/node/astro-detect.js";
+import { hashTransform, jpegSize, shorthash } from "../src/node/astro-hash.js";
+import { collectWorkerModules } from "../src/node/astro-modules.js";
+import { discoverPages, normalizedFilename, pageRoute } from "../src/node/astro-pages.js";
+import { resolveAstroSpecifier } from "../src/node/astro-resolve.js";
+import { resetWorkerCliHandlers } from "../src/node/cli-handlers.js";
+import { npmCommand, npxCommand, type MjolnirNodeBinding } from "../src/node/commands.js";
+import type { PackageBucket } from "../src/node/r2.js";
+import { memoryBucket } from "./memory-bucket.js";
+
+function memoryReader(files: Record<string, string | Uint8Array>) {
+  const dirs = new Set<string>(["/"]);
+  for (const path of Object.keys(files)) {
+    let current = path;
+    while (current !== "/") {
+      const parent = current.slice(0, current.lastIndexOf("/")) || "/";
+      dirs.add(parent);
+      current = parent;
+    }
+  }
+  return {
+    async stat(path: string) {
+      if (files[path]) return { kind: "file" as const };
+      if (dirs.has(path)) return { kind: "dir" as const };
+      return null;
+    },
+    async read(path: string) {
+      const value = files[path];
+      if (value == null) return null;
+      return typeof value === "string" ? new TextEncoder().encode(value) : value;
+    },
+    async readdir(path: string) {
+      if (!dirs.has(path) && path !== "/") return null;
+      const prefix = path === "/" ? "/" : `${path}/`;
+      const names = new Map<string, "file" | "dir">();
+      for (const file of Object.keys(files)) {
+        if (!file.startsWith(prefix)) continue;
+        const rest = file.slice(prefix.length);
+        const [name, ...more] = rest.split("/");
+        if (!name) continue;
+        names.set(name, more.length ? "dir" : "file");
+      }
+      for (const dir of dirs) {
+        if (!dir.startsWith(prefix) || dir === path) continue;
+        const rest = dir.slice(prefix.length);
+        if (!rest || rest.includes("/")) continue;
+        names.set(rest, "dir");
+      }
+      return [...names.entries()].map(([name, kind]) => ({ name, kind }));
+    },
+  };
+}
+
+describe("astro command subset", () => {
+  it("accepts astro build and rejects other subcommands and flags", () => {
+    expect(unsupportedAstroReason(["build"])).toBeNull();
+    expect(unsupportedAstroReason(["build", "--root", "site"])).toBeNull();
+    expect(unsupportedAstroReason(["--help"])).toBe("--help");
+    expect(unsupportedAstroReason(["--version"])).toBe("--version");
+    expect(unsupportedAstroReason(["dev"])).toBe("dev");
+    expect(unsupportedAstroReason(["preview"])).toBe("preview");
+    expect(unsupportedAstroReason(["check"])).toBe("check");
+    expect(unsupportedAstroReason(["sync"])).toBe("sync");
+    expect(unsupportedAstroReason(["build", "--watch"])).toBe("--watch");
+    expect(unsupportedAstroReason(["build", "--outDir", "out"])).toBe("--outDir");
+    expect(astroRootArg(["build", "--root", "site"], "/workspace")).toBe("/workspace/site");
+  });
+});
+
+describe("astro page discovery", () => {
+  it("maps index and nested pages to directory output", async () => {
+    expect(pageRoute("/workspace/src/pages/index.astro", "index.astro")).toEqual({
+      file: "/workspace/src/pages/index.astro",
+      route: "/",
+      outfile: "index.html",
+    });
+    expect(pageRoute("/workspace/src/pages/about.astro", "about.astro").outfile).toBe("about/index.html");
+    expect(pageRoute("/workspace/src/pages/blog/index.astro", "blog/index.astro").outfile).toBe("blog/index.html");
+    expect(normalizedFilename("/workspace", "/workspace/src/pages/index.astro")).toBe("/src/pages/index.astro");
+    const reader = memoryReader({
+      "/workspace/src/pages/index.astro": "<html></html>",
+      "/workspace/src/pages/about.astro": "<html></html>",
+      "/workspace/src/pages/blog/index.astro": "<html></html>",
+    });
+    const pages = await discoverPages(reader, "/workspace");
+    expect(pages.map((page) => page.outfile)).toEqual(["index.html", "about/index.html", "blog/index.html"]);
+  });
+});
+
+describe("astro project fallback", () => {
+  const supported = {
+    "/site/package.json": JSON.stringify({ dependencies: { astro: "^7.4.5", "@asgrd/site": "^0.2.0" } }),
+    "/site/astro.config.mjs": `import asgardSite from "@asgrd/site";\nimport { defineConfig } from "astro/config";\nexport default defineConfig({ integrations: [asgardSite()] });\n`,
+    "/site/src/pages/index.astro": "<html><body>hi</body></html>",
+    "/site/node_modules/@astrojs/compiler-binding-wasm32-wasi/astro.wasm32-wasi.wasm": "wasm",
+    "/site/node_modules/@rolldown/workerd/dist/rolldown-binding.wasm32-emscripten.wasm": "wasm",
+    "/site/node_modules/lightningcss-wasm/lightningcss_node.wasm": "wasm",
+    "/site/node_modules/@asgrd/site/dist/astro/files.js": `import { readdir, readFile, stat } from "node:fs/promises";\n`,
+  };
+
+  it("accepts a static asgard-site project", async () => {
+    expect(await projectNeedsAstroFallback(memoryReader(supported), "/site")).toBeNull();
+  });
+
+  it("falls back for markdown, client scripts, adapters, and missing wasm", async () => {
+    expect(await projectNeedsAstroFallback(memoryReader({ ...supported, "/site/src/pages/post.md": "# hi" }), "/site")).toBe("markdown-page");
+    expect(
+      await projectNeedsAstroFallback(memoryReader({ ...supported, "/site/src/pages/index.astro": "<script>alert(1)</script>" }), "/site"),
+    ).toBe("client-script");
+    expect(
+      await projectNeedsAstroFallback(
+        memoryReader({
+          ...supported,
+          "/site/package.json": JSON.stringify({ dependencies: { astro: "^7", "@asgrd/site": "^0.2", "@astrojs/cloudflare": "^12" } }),
+        }),
+        "/site",
+      ),
+    ).toBe("adapter");
+    const { ["/site/node_modules/lightningcss-wasm/lightningcss_node.wasm"]: _, ...missing } = supported;
+    expect(await projectNeedsAstroFallback(memoryReader(missing), "/site")).toBe("missing-lightningcss-wasm");
+  });
+});
+
+describe("astro resolve", () => {
+  it("follows package exports and self-references", async () => {
+    const reader = memoryReader({
+      "/site/node_modules/@asgrd/site/package.json": JSON.stringify({
+        name: "@asgrd/site",
+        exports: { ".": "./dist/astro/index.js", "./core": "./dist/core/index.js", "./components": "./components/index.ts" },
+      }),
+      "/site/node_modules/@asgrd/site/dist/astro/index.js": "export default {}",
+      "/site/node_modules/@asgrd/site/dist/core/index.js": "export {}",
+      "/site/node_modules/@asgrd/site/components/index.ts": "export {}",
+      "/site/node_modules/astro/package.json": JSON.stringify({
+        name: "astro",
+        exports: { "./compiler-runtime": "./dist/runtime/compiler/index.js" },
+        imports: { "#astro-internal/ambient-manifest": "./dist/core/manifest/ambient-source.js" },
+      }),
+      "/site/node_modules/astro/dist/runtime/compiler/index.js": "export {}",
+      "/site/node_modules/astro/dist/core/manifest/ambient-source.js": "export {}",
+    });
+    expect(await resolveAstroSpecifier(reader, "/site/src/pages/index.astro", "@asgrd/site/core", "/site")).toBe(
+      "/site/node_modules/@asgrd/site/dist/core/index.js",
+    );
+    expect(await resolveAstroSpecifier(reader, "/site/node_modules/@asgrd/site/dist/core/index.js", "@asgrd/site/core", "/site")).toBe(
+      "/site/node_modules/@asgrd/site/dist/core/index.js",
+    );
+    expect(await resolveAstroSpecifier(reader, "/site/src/pages/index.astro", "astro/compiler-runtime", "/site")).toBe(
+      "/site/node_modules/astro/dist/runtime/compiler/index.js",
+    );
+    expect(
+      await resolveAstroSpecifier(reader, "/site/node_modules/astro/dist/runtime/compiler/index.js", "#astro-internal/ambient-manifest", "/site"),
+    ).toBe("/site/node_modules/astro/dist/core/manifest/ambient-source.js");
+  });
+});
+
+describe("astro image helpers", () => {
+  it("hashes passthrough transforms the way Astro does", () => {
+    expect(shorthash("astro")).toMatch(/^[0-9A-Za-z]+$/);
+    const hash = hashTransform({ src: "/_astro/hero.abc.jpg" }, "astro/assets/services/noop", ["src"]);
+    expect(hash.length).toBeGreaterThan(2);
+  });
+
+  it("reads JPEG dimensions", () => {
+    const jpeg = Uint8Array.from([
+      0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x01, 0x90, 0x02, 0x58, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
+    ]);
+    expect(jpegSize(jpeg)).toEqual({ width: 600, height: 400 });
+  });
+});
+
+describe("astro wasm modules", () => {
+  it("keeps the Rolldown wasm under its Worker Loader specifier", async () => {
+    const wasm = new Uint8Array([0, 97, 115, 109]).buffer;
+    const graph = await collectWorkerModules(memoryReader({}), {
+      root: "/site",
+      entryName: "bundle.js",
+      entrySource: `import wasmModule from "@rolldown/workerd/rolldown.wasm";\nexport default wasmModule;\n`,
+      wasm: { "@rolldown/workerd/rolldown.wasm": wasm },
+    });
+    expect(graph.modules["@rolldown/workerd/rolldown.wasm"]).toEqual({ wasm: expect.any(ArrayBuffer) });
+    expect(graph.modules["bundle.js"]?.js).toContain("@rolldown/workerd/rolldown.wasm");
+  });
+});
+
+describe("astro command fallback", () => {
+  it("sends astro dev and disabled builds to the container", async () => {
+    const fs = workspaceFs();
+    const calls: string[] = [];
+    await astroCommand(["dev"], { fs, cwd: "/workspace", env: {} }, deps(calls));
+    expect(calls).toEqual(["container:'astro' 'dev'"]);
+
+    resetAstroHandlerForTests();
+    setAstroEnabled(false);
+    await astroCommand(["build"], { fs, cwd: "/workspace", env: {} }, deps(calls));
+    expect(calls.at(-1)).toBe("container:'astro' 'build'");
+    resetAstroHandlerForTests();
+  });
+
+  it("runs astro build on the worker when the host handler is present", async () => {
+    const fs = workspaceFs();
+    const calls: string[] = [];
+    const result = await astroCommand(["build"], { fs, cwd: "/workspace", env: {} }, {
+      ...deps(calls),
+      env: {
+        PACKAGES: memoryBucket(),
+        MJOLNIR: {
+          ...binding(calls),
+          runAstro: async () => ({ stdout: "worker\n", stderr: "", exitCode: 0 }),
+        },
+      },
+    });
+    expect(calls).toEqual([]);
+    expect(result.stdout).toBe("worker\n");
+  });
+
+  it("lets npx astro build hit the registered handler", async () => {
+    resetWorkerCliHandlers();
+    resetAstroHandlerForTests();
+    ensureAstroHandler();
+    const fs = workspaceFs({
+      "/workspace/.mjolnir/node-mount.json": JSON.stringify({
+        version: 1,
+        roots: [
+          {
+            dir: "/workspace",
+            entries: [{ path: "node_modules/astro", bins: { astro: "astro.js" }, name: "astro", version: "7.4.5" }],
+          },
+        ],
+      }),
+      "/workspace/node_modules/astro/astro.js": "#!/usr/bin/env node\n",
+    });
+    const calls: string[] = [];
+    const result = await npxCommand(["astro", "build"], { fs, cwd: "/workspace", env: {} }, {
+      env: {
+        PACKAGES: memoryBucket(),
+        MJOLNIR: {
+          ...binding(calls),
+          runAstro: async () => ({ stdout: "npx-worker\n", stderr: "", exitCode: 0 }),
+        },
+      },
+      registry: "https://registry.npmjs.org",
+      runnerSource: "",
+      workerCommands: new Set(),
+    });
+    resetWorkerCliHandlers();
+    resetAstroHandlerForTests();
+    expect(result.stdout).toBe("npx-worker\n");
+    expect(calls).toEqual([]);
+  });
+
+  it("lets npm run build invoke astro through the handler", async () => {
+    resetWorkerCliHandlers();
+    resetAstroHandlerForTests();
+    ensureAstroHandler();
+    const fs = workspaceFs({
+      "/workspace/package.json": JSON.stringify({ name: "site", scripts: { build: "astro build" } }),
+      "/workspace/.mjolnir/node-mount.json": JSON.stringify({
+        version: 1,
+        roots: [
+          {
+            dir: "/workspace",
+            entries: [{ path: "node_modules/astro", bins: { astro: "astro.js" }, name: "astro", version: "7.4.5" }],
+          },
+        ],
+      }),
+      "/workspace/node_modules/astro/astro.js": "#!/usr/bin/env node\n",
+    });
+    const calls: string[] = [];
+    const result = await npmCommand(["run", "build"], { fs, cwd: "/workspace", env: {} }, {
+      env: {
+        PACKAGES: memoryBucket(),
+        MJOLNIR: {
+          ...binding(calls),
+          runAstro: async () => ({ stdout: "npm-worker\n", stderr: "", exitCode: 0 }),
+        },
+      },
+      registry: "https://registry.npmjs.org",
+      runnerSource: "",
+      workerCommands: new Set(),
+    });
+    resetWorkerCliHandlers();
+    resetAstroHandlerForTests();
+    expect(result.stdout).toBe("npm-worker\n");
+    expect(calls).toEqual([]);
+  });
+});
+
+describe("astro assemble options", () => {
+  it("drops astro from the worker when astro is false", () => {
+    const plan = assembleMjolnir(assembleOptions({ astro: false }), assembleModules);
+    expect(plan.workerCommands.has("astro")).toBe(false);
+    expect(plan.workerCommands.has("npm")).toBe(true);
+    expect(plan.astro.enabled).toBe(false);
+  });
+});
+
+const assemblePackages: PackageBucket = {
+  get: async () => null,
+  put: async () => undefined,
+  head: async () => null,
+};
+
+const assembleModules: DefaultShellModules = {
+  curl: { "feature-curl.js": { js: "export const curl = true;" } },
+  jq: { "feature-jq.js": { js: "export const jq = true;" } },
+  python: { "feature-python.js": { js: "export const python = true;" } },
+  core: {
+    "shell.js": {
+      js: "export class ShellWorker { extraCommands() { return []; } }\nthis.extraCommands(ws);\n",
+    },
+  },
+};
+
+function assembleOptions(overrides: Record<string, unknown> = {}) {
+  return {
+    storage: {
+      get: async () => undefined,
+      put: async () => undefined,
+      delete: async () => false,
+      setAlarm: async () => undefined,
+      deleteAlarm: async () => undefined,
+    },
+    ctx: {},
+    loader: {},
+    host: { binding: "MjolnirAgent", id: "id-1", name: "one" },
+    container: () => ({
+      getWorkspaceContainer: async () => ({
+        status: async () => ({ running: false }),
+        setInactivityTimeout: async () => {},
+      }),
+    }),
+    getWorkspace: async () => ({}),
+    gh: { wasmURL: "https://example.invalid/gh.wasm" },
+    packages: assemblePackages,
+    ...overrides,
+  } as Parameters<typeof assembleMjolnir>[0];
+}
+
+function workspaceFs(extra: Record<string, string> = {}) {
+  return new InMemoryFs({
+    "/workspace/package.json": JSON.stringify({ name: "site" }),
+    ...extra,
+  });
+}
+
+function deps(calls: string[]) {
+  return {
+    env: { PACKAGES: memoryBucket(), MJOLNIR: binding(calls) },
+    registry: "https://registry.npmjs.org",
+    runnerSource: "",
+    workerCommands: new Set<string>(),
+  };
+}
+
+function binding(calls: string[]): MjolnirNodeBinding {
+  return {
+    decide: async () => ({ target: "worker", reason: "worker", unsupported: [] }),
+    exec: async (command, options) => {
+      calls.push(`${options.backend}:${command}`);
+      return { stdout: "container\n", stderr: "", exitCode: 0 };
+    },
+    runNode: async () => {
+      throw new Error("node should not start");
+    },
+    setManifest: async () => undefined,
+  };
+}

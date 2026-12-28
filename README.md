@@ -2,7 +2,7 @@
 
 A small wrapper around [`@cloudflare/computer`](https://github.com/cloudflare/computer) that gives an agent one workspace and one bash tool.
 
-Commands just-bash can run stay on a [Dynamic Worker](https://developers.cloudflare.com/workers/runtime-apis/bindings/worker-loader/) (`WorkerShellBackend`). Anything else runs on the container backend for the **same** workspace, so the files are shared. The worker shell comes with `git`, `curl`, `jq`, `python`, [`gh`](https://github.com/asgrdco/gh-cli), and worker-side `npm ci`, `npm run`, `npx`, and `node`.
+Commands just-bash can run stay on a [Dynamic Worker](https://developers.cloudflare.com/workers/runtime-apis/bindings/worker-loader/) (`WorkerShellBackend`). Anything else runs on the container backend for the **same** workspace, so the files are shared. The worker shell comes with `git`, `curl`, `jq`, `python`, [`gh`](https://github.com/asgrdco/gh-cli), worker-side `npm ci`, `npm run`, `npx`, `node`, and static `astro build` for `@asgrd/site`.
 
 `WorkerShellBackend` and `ContainerBackend` are experimental upstream. This package uses their public npm API and does not fork them.
 
@@ -165,7 +165,7 @@ Modules in the loader table are source strings. They cannot import npm packages 
 
 `shell` and `containerOptions` forward the other backend fields (`loaderId`, `ignore`, `launch`, `instance`, …). `workspace` forwards the other workspace fields (`mounts`, and so on).
 
-## `npm`, `npx`, `node`, and `tsc`
+## `npm`, `npx`, `node`, `tsc`, and `astro`
 
 These run in the worker shell. `node: false`, or `commands.remove` of any one of `npm`, `npx`, or `node`, drops `npm`, `npx`, `node`, and `tsc` and the router sends them to the container. `exec(command, { backend: "container" })` forces one script onto the container without changing the default.
 
@@ -231,7 +231,15 @@ The worker's outbound is the worker's default `fetch`. This workerd cannot use a
 | `child_process` | `exec` goes back through the shell router. `execSync` and `spawnSync` throw `ENOSYS`. |
 | `path`, `os`, `buffer`, `events`, `stream`, `util`, `url`, `assert`, `zlib`, `crypto`, `tls`, `http`, `https` | The Workers `nodejs_compat` implementations, with the same `tls.rootCertificates` and `X509Certificate` fallbacks as before. |
 
-`registerWorkerCli` is the hook for a worker-side handler for a specific bin. `tsc` registers itself. A handler that returns a result finishes the invocation. Returning `null` continues with the graph walk. `vitest` and `biome` are not registered yet.
+`registerWorkerCli` is the hook for a worker-side handler for a specific bin. `tsc` and `astro` register themselves. A handler that returns a result finishes the invocation. Returning `null` continues with the graph walk. `vitest` and `biome` are not registered yet.
+
+### `astro build`
+
+Bare `astro build`, `npx astro build`, and `npm run` scripts whose command is `astro build` stay on the worker for the static `@asgrd/site` subset (Astro 7, content tokens, design CSS, passthrough images, scoped CSS, `public/` files). `astro: false`, or `commands.remove: ["astro"]`, leaves `astro` on the container. `node: false` drops `astro` with the other node commands.
+
+The WASM-heavy stages run in separate Dynamic Workers. The host reads `@astrojs/compiler-binding-wasm32-wasi`, `@rolldown/workerd`, and `lightningcss-wasm` from the workspace `node_modules` (including the R2 mount) and the Worker Loader compiles `{ wasm: ArrayBuffer }`. Those binaries are not bundled into the host Worker. The compiler isolate uses 981 shared-memory pages (~61 MiB). Rolldown is disposed after each build. Compat dates are `>= 2025-08-15` so `@rolldown/workerd` can use `MessageChannel`.
+
+Anything outside that subset falls back to the container with no partial `dist/` write: `astro dev` / `preview` / `check` / `sync`, `--watch`, `--outDir`, server adapters, Markdown/MDX, client scripts or islands, Tailwind/PostCSS/preprocessors, extra integrations, Sharp, `getStaticPaths`, or missing WASM packages. The container still cannot see the read-only `node_modules` mount.
 
 ### `tsc`
 

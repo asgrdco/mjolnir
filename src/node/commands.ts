@@ -48,6 +48,13 @@ export interface MjolnirNodeBinding {
     env: Record<string, string>;
     bridge?: unknown;
   }): Promise<{ stdout: string; stderr: string; exitCode: number }>;
+  runAstro?(request: {
+    root: string;
+    args: string[];
+    cwd: string;
+    env: Record<string, string>;
+    bridge?: unknown;
+  }): Promise<{ stdout: string; stderr: string; exitCode: number; fallback?: string }>;
   runGh?(request: {
     args: string[];
     cwd: string;

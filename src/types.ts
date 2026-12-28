@@ -102,7 +102,7 @@ export interface CommandCustomization {
     jq?: ShellModuleGroup | false;
     python?: ShellModuleGroup | false;
     gh?: ShellModuleGroup | false;
-    /** `false` drops `npm`, `npx`, `node`, and `tsc` together. */
+    /** `false` drops `npm`, `npx`, `node`, `tsc`, and `astro` together. */
     node?: ShellModuleGroup | false;
   };
 }
@@ -213,6 +213,11 @@ export interface CreateMjolnirOptions {
    * `packages` is set. `false` sends those commands to the container.
    */
   node?: false | { registry?: string };
+  /**
+   * Worker-side `astro build` for the static `@asgrd/site` subset.
+   * Enabled with `node`. Pass `false` to leave `astro` on the container.
+   */
+  astro?: false | Record<string, never>;
   commands?: CommandCustomization;
   /**
    * Extra `WorkerShellBackend` options. `loader`, `workspace`, `ctx`,

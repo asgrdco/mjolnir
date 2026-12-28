@@ -1,0 +1,69 @@
+{
+  "formatVersion": 1,
+  "name": "Home page",
+  "tokens": {
+    "hero.title": {
+      "type": "text",
+      "name": "Hero headline",
+      "maxLength": 60,
+      "value": "Bread worth waking up for"
+    },
+    "hero.body": {
+      "type": "richText",
+      "name": "Hero intro",
+      "value": "We bake **every morning**, \\{{ braces }} and all."
+    },
+    "hero.image": {
+      "type": "image",
+      "name": "Hero photo",
+      "value": {
+        "src": "../assets/hero.jpg",
+        "alt": "Loaves cooling on a rack"
+      }
+    },
+    "hero.cta": {
+      "type": "link",
+      "name": "Hero button",
+      "value": {
+        "href": "/order",
+        "label": "Order now"
+      }
+    },
+    "hero.ctaStyle": {
+      "type": "preset",
+      "name": "Hero button style",
+      "of": "buttonStyle",
+      "value": "pill"
+    },
+    "hero.scheme": {
+      "type": "preset",
+      "name": "Hero colors",
+      "of": "scheme",
+      "value": "inverted"
+    },
+    "features": {
+      "type": "list",
+      "name": "Feature cards",
+      "item": {
+        "title": {
+          "type": "text",
+          "name": "Title"
+        },
+        "body": {
+          "type": "richText",
+          "name": "Body"
+        }
+      },
+      "value": [
+        {
+          "title": "Sourdough",
+          "body": "Naturally *leavened*."
+        },
+        {
+          "title": "Rye",
+          "body": "Dense and dark."
+        }
+      ]
+    }
+  }
+}
