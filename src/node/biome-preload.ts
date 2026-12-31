@@ -1,6 +1,12 @@
 import { Buffer } from "node:buffer";
 
-import { detectChangedBiomeFiles, listMatchingFiles, writeBiomeBaseline } from "./biome-changed.js";
+import {
+  detectChangedBiomeFiles,
+  listMatchingFiles,
+  writeBiomeRev,
+  type BiomeRevStore,
+  type VfsQuery,
+} from "./biome-changed.js";
 import { parseBiomeArgs } from "./biome-cli.js";
 import { parseJsonc } from "./biome-jsonc.js";
 import { normalizeAbs, posix } from "./paths.js";
@@ -18,6 +24,7 @@ export interface BiomeSnapshot {
   configuration: Record<string, unknown>;
   targets: string[];
   loadedPaths: string[];
+  nextRev: number | null;
 }
 
 export interface PreloadBiomeOptions {
@@ -25,6 +32,8 @@ export interface PreloadBiomeOptions {
   args: readonly string[];
   globs: readonly string[];
   changedOnly: boolean;
+  vfs?: VfsQuery;
+  revStore?: BiomeRevStore;
 }
 
 const CONFIG_NAMES = ["biome.json", "biome.jsonc"];
@@ -32,19 +41,22 @@ const CONFIG_NAMES = ["biome.json", "biome.jsonc"];
 /**
  * Load only the files Biome will process, plus `biome.json` / `biome.jsonc`.
  * Explicit paths win. With no paths, `changedOnly` keeps the snapshot to
- * matching files whose hash differs from the baseline.
+ * matching files whose workspace `rev` is newer than the stored cursor.
  */
 export async function preloadBiomeSnapshot(bridge: FsBridge, options: PreloadBiomeOptions): Promise<BiomeSnapshot> {
   const cwd = normalizeAbs(options.cwd);
   const parsed = parseBiomeArgs(options.args);
   const config = await loadConfig(bridge, cwd);
-  const targets = await resolveTargets(bridge, {
+  const resolved = await resolveTargets(bridge, {
     cwd,
     parsedPaths: parsed.paths,
     command: parsed.command,
     globs: options.globs,
     changedOnly: options.changedOnly,
+    vfs: options.vfs,
+    revStore: options.revStore,
   });
+  const targets = resolved.targets;
   const files: BiomeSnapshotFile[] = [];
   const loaded = new Set<string>();
   if (config.path) {
@@ -69,16 +81,12 @@ export async function preloadBiomeSnapshot(bridge: FsBridge, options: PreloadBio
     configuration: config.configuration,
     targets,
     loadedPaths: [...loaded],
+    nextRev: resolved.nextRev,
   };
 }
 
-export async function recordBiomeBaseline(
-  bridge: FsBridge,
-  cwd: string,
-  globs: readonly string[],
-): Promise<void> {
-  const detected = await detectChangedBiomeFiles(bridge, { cwd, globs });
-  await writeBiomeBaseline(bridge, detected.hashes);
+export async function recordBiomeRev(store: BiomeRevStore, rev: number): Promise<void> {
+  await writeBiomeRev(store, rev);
 }
 
 async function resolveTargets(
@@ -89,8 +97,10 @@ async function resolveTargets(
     command: string | null;
     globs: readonly string[];
     changedOnly: boolean;
+    vfs?: VfsQuery;
+    revStore?: BiomeRevStore;
   },
-): Promise<string[]> {
+): Promise<{ targets: string[]; nextRev: number | null }> {
   if (options.parsedPaths.length) {
     const out: string[] = [];
     for (const raw of options.parsedPaths) {
@@ -103,13 +113,27 @@ async function resolveTargets(
         out.push(full);
       }
     }
-    return [...new Set(out)].sort();
+    return { targets: [...new Set(out)].sort(), nextRev: null };
   }
   if (options.changedOnly && options.command !== "ci") {
-    const detected = await detectChangedBiomeFiles(bridge, { cwd: options.cwd, globs: options.globs });
-    return detected.changed;
+    const detected = await detectChangedBiomeFiles(bridge, {
+      cwd: options.cwd,
+      globs: options.globs,
+      vfs: options.vfs,
+      revStore: options.revStore,
+    });
+    return { targets: detected.changed, nextRev: detected.nextRev };
   }
-  return listMatchingFiles(bridge, options.cwd, options.globs);
+  const targets = await listMatchingFiles(bridge, options.cwd, options.globs);
+  const detected = options.vfs
+    ? await detectChangedBiomeFiles(bridge, {
+        cwd: options.cwd,
+        globs: options.globs,
+        vfs: options.vfs,
+        revStore: options.revStore,
+      })
+    : { nextRev: null };
+  return { targets, nextRev: detected.nextRev };
 }
 
 async function loadConfig(

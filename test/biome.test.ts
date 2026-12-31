@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 
 import { resetWorkerCliHandlers } from "../src/node/cli-handlers.js";
-import { detectChangedBiomeFiles, writeBiomeBaseline } from "../src/node/biome-changed.js";
+import { detectChangedBiomeFiles, writeBiomeRev } from "../src/node/biome-changed.js";
+import { memoryVfs } from "./biome-vfs.js";
 import { parseBiomeArgs, unsupportedBiomeReason } from "../src/node/biome-cli.js";
 import { biomeCommand, ensureBiomeHandler, findWasmBundler, resetBiomeHandlerForTests } from "../src/node/biome-command.js";
 import { DEFAULT_BIOME_GLOBS, matchGlob } from "../src/node/biome-glob.js";
@@ -81,29 +82,69 @@ describe("biome globs and CLI parsing", () => {
 });
 
 describe("changed-file glob detection", () => {
-  it("loads only changed matching files plus biome.json", async () => {
+  it("loads only files whose vfs rev is newer than the cursor", async () => {
     const { fs, bridge: live } = await workspaceWithBiome({
       "/workspace/biome.json": JSON.stringify({ formatter: { enabled: true } }),
       "/workspace/src/keep.ts": "export const keep = 1;\n",
       "/workspace/src/edit.ts": "export const edit = 1;\n",
       "/workspace/notes.md": "# notes\n",
     });
-    const detected = await detectChangedBiomeFiles(live, { cwd: "/workspace", globs: DEFAULT_BIOME_GLOBS });
-    expect(detected.matching).toEqual(expect.arrayContaining(["/workspace/src/keep.ts", "/workspace/src/edit.ts", "/workspace/biome.json"]));
-    expect(detected.matching).not.toContain("/workspace/notes.md");
-    await writeBiomeBaseline(live, detected.hashes);
+    const vfs = memoryVfs();
+    vfs.writeFile("/workspace/biome.json");
+    vfs.writeFile("/workspace/src/keep.ts");
+    vfs.writeFile("/workspace/src/edit.ts");
+    vfs.writeFile("/workspace/notes.md");
+
+    const first = await detectChangedBiomeFiles(live, {
+      cwd: "/workspace",
+      globs: DEFAULT_BIOME_GLOBS,
+      vfs: vfs.db,
+      revStore: vfs.store,
+    });
+    expect(first.changed).toEqual(expect.arrayContaining(["/workspace/src/keep.ts", "/workspace/src/edit.ts", "/workspace/biome.json"]));
+    expect(first.changed).not.toContain("/workspace/notes.md");
+    await writeBiomeRev(vfs.store, first.nextRev ?? vfs.rev());
 
     await fs.writeFile("/workspace/src/edit.ts", "export const edit = 2;\n");
+    vfs.writeFile("/workspace/src/edit.ts");
     const snapshot = await preloadBiomeSnapshot(live, {
       cwd: "/workspace",
       args: ["check"],
       globs: DEFAULT_BIOME_GLOBS,
       changedOnly: true,
+      vfs: vfs.db,
+      revStore: vfs.store,
     });
     expect(snapshot.targets).toEqual(["/workspace/src/edit.ts"]);
     expect(snapshot.loadedPaths).toEqual(expect.arrayContaining(["/workspace/src/edit.ts", "/workspace/biome.json"]));
     expect(snapshot.loadedPaths).not.toContain("/workspace/src/keep.ts");
     expect(snapshot.loadedPaths).not.toContain("/workspace/notes.md");
+  }, 30000);
+
+  it("drops deleted paths from vfs_changes and follows a rename", async () => {
+    const { bridge: live } = await workspaceWithBiome({
+      "/workspace/src/keep.ts": "export const keep = 1;\n",
+      "/workspace/src/gone.ts": "export const gone = 1;\n",
+      "/workspace/src/old.ts": "export const renamed = 1;\n",
+    });
+    const vfs = memoryVfs();
+    vfs.writeFile("/workspace/src/keep.ts");
+    vfs.writeFile("/workspace/src/gone.ts");
+    vfs.writeFile("/workspace/src/old.ts");
+    await writeBiomeRev(vfs.store, vfs.rev());
+
+    vfs.deleteFile("/workspace/src/gone.ts");
+    vfs.rename("/workspace/src/old.ts", "/workspace/src/new.ts");
+    const detected = await detectChangedBiomeFiles(live, {
+      cwd: "/workspace",
+      globs: DEFAULT_BIOME_GLOBS,
+      vfs: vfs.db,
+      revStore: vfs.store,
+    });
+    expect(detected.changed).toEqual(["/workspace/src/new.ts"]);
+    expect(detected.changed).not.toContain("/workspace/src/gone.ts");
+    expect(detected.changed).not.toContain("/workspace/src/old.ts");
+    expect(detected.changed).not.toContain("/workspace/src/keep.ts");
   }, 30000);
 });
 

@@ -85,6 +85,7 @@ export function createMjolnir(options: CreateMjolnirOptions): Mjolnir {
         storage: options.storage,
         egress: plan.shell.egress as ConstructorParameters<typeof MjolnirRouter>[0]["egress"],
         durableObjectId: options.host.id,
+        getWorkspace: options.getWorkspace,
         gh:
           plan.gh.enabled && plan.gh.wasmURL
             ? { wasmURL: plan.gh.wasmURL, wasmExecSource: plan.gh.wasmExecSource }

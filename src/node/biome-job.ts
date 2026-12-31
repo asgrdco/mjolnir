@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
 
-import { encodeSnapshotFiles, preloadBiomeSnapshot, recordBiomeBaseline } from "./biome-preload.js";
+import type { BiomeRevStore, VfsQuery } from "./biome-changed.js";
+import { encodeSnapshotFiles, preloadBiomeSnapshot, recordBiomeRev } from "./biome-preload.js";
 import { parseBiomeArgs } from "./biome-cli.js";
 import { FS_MESSAGE_BYTES } from "./limits.js";
 import { posix } from "./paths.js";
@@ -17,6 +18,8 @@ export interface BiomeJobInput {
   cwd: string;
   globs: readonly string[];
   changedOnly: boolean;
+  vfs?: VfsQuery;
+  revStore?: BiomeRevStore;
 }
 
 export interface BiomeJobResult {
@@ -140,6 +143,8 @@ export async function runBiomeJob(
     args: input.args,
     globs: input.globs,
     changedOnly: input.changedOnly,
+    vfs: input.vfs,
+    revStore: input.revStore,
   });
   const result = await runWorker({
     command: parsed.command,
@@ -155,8 +160,8 @@ export async function runBiomeJob(
     wasm: copyArrayBuffer(wasm),
   });
   const flushed = await flushWrites(bridge, result.writes);
-  if (input.changedOnly) {
-    await recordBiomeBaseline(bridge, input.cwd, input.globs);
+  if (parsed.paths.length === 0 && snapshot.nextRev != null && input.revStore) {
+    await recordBiomeRev(input.revStore, snapshot.nextRev);
   }
   return {
     stdout: result.stdout,

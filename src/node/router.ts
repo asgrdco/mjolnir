@@ -12,6 +12,7 @@ import { runTscJob } from "./tsc-job.js";
 import { buildTscLauncher } from "./tsc-launcher.js";
 import { wrapCompilerModule, type TscRunInput, type TscRunResult } from "./tsc-runtime.js";
 import { tscRunnerSource } from "./generated/tsc-runner-source.js";
+import { vfsFromWorkspace } from "./biome-changed.js";
 import { runBiomeJob, type BiomeWorkerPayload } from "./biome-job.js";
 import { buildBiomeLauncher } from "./biome-launcher.js";
 import { biomeRunnerSource } from "./generated/biome-runner-source.js";
@@ -57,6 +58,11 @@ export interface RouterDeps {
     wasmExecSource?: string;
     fetch?: GhWasmFetch;
   };
+  /**
+   * Workspace that owns the Durable Object SQLite store. Biome reads
+   * `vfs_nodes` / `vfs_changes` from `workspace.db` to find changed files.
+   */
+  getWorkspace?: () => Promise<unknown> | unknown;
 }
 
 interface NodeBridge {
@@ -210,6 +216,8 @@ export class MjolnirRouter extends RpcTarget {
           cwd: request.cwd,
           globs: request.globs,
           changedOnly: request.changedOnly,
+          vfs: await this.workspaceVfs(),
+          revStore: this.deps.storage,
         },
         (payload) => this.runBiomeWorker(token, payload),
       );
@@ -371,6 +379,15 @@ export class MjolnirRouter extends RpcTarget {
     } finally {
       this.sessions.delete(token);
       worker?.[Symbol.dispose]?.();
+    }
+  }
+
+  private async workspaceVfs() {
+    if (!this.deps.getWorkspace) return undefined;
+    try {
+      return vfsFromWorkspace(await this.deps.getWorkspace());
+    } catch {
+      return undefined;
     }
   }
 }

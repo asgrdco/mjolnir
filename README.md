@@ -265,7 +265,7 @@ createMjolnir({
 });
 ```
 
-`globs` defaults to the list above. `changedOnly` defaults to `true`: `format`, `lint`, and `check` with no paths run only on matching files whose SHA-256 differs from `/workspace/.mjolnir/biome-baseline.json`. A missing baseline treats every matching file as changed. After that run the baseline is updated. `biome ci` with no paths still scans every matching file. Explicit paths, or `.`, ignore the baseline. Only the targeted files plus `biome.json` / `biome.jsonc` (and relative `extends`) are loaded into the snapshot. `node_modules` is not walked.
+`globs` defaults to the list above. `changedOnly` defaults to `true`: `format`, `lint`, and `check` with no paths run only on matching files whose Durable Object `vfs_nodes.rev` is newer than the stored Biome cursor. A missing cursor treats every matching file as changed. After a path-less run the cursor is set to the workspace `rev` captured at scan time. Deletes and rename sources are read from `vfs_changes` and dropped from the target list. `biome ci` with no paths still scans every matching file. Explicit paths, or `.`, ignore the cursor. Only the targeted files plus `biome.json` / `biome.jsonc` (and relative `extends`) are loaded into the snapshot. `node_modules` is not walked.
 
 These modes fall back to the container instead of failing:
 

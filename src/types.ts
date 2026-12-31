@@ -115,9 +115,9 @@ export type BiomeOptions =
       globs?: string[];
       /**
        * When true (the default), `format` / `lint` / `check` with no paths
-       * run only on matching files whose hash differs from the baseline.
-       * `biome ci` still scans every matching file. Pass `.` or explicit
-       * paths to ignore the baseline.
+       * run only on matching files whose workspace `rev` is newer than the
+       * last Biome cursor. `biome ci` still scans every matching file.
+       * Pass `.` or explicit paths to ignore the cursor.
        */
       changedOnly?: boolean;
     };
@@ -232,7 +232,7 @@ export interface CreateMjolnirOptions {
    * Worker-side Biome. Enabled with `node`. `false` leaves `biome` on the
    * container. `globs` selects which workspace files count as Biome inputs.
    * `changedOnly` (default true) runs path-less commands on matching files
-   * whose content hash differs from `.mjolnir/biome-baseline.json`.
+   * whose Durable Object `vfs_nodes.rev` is newer than the stored cursor.
    */
   biome?: false | { globs?: string[]; changedOnly?: boolean };
   commands?: CommandCustomization;

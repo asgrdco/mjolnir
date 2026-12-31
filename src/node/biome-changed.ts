@@ -1,55 +1,166 @@
-import { Buffer } from "node:buffer";
-
 import { matchesAnyGlob, shouldSkipDir } from "./biome-glob.js";
 import { normalizeAbs, posix } from "./paths.js";
 import type { FsBridge } from "./promise-fs.js";
-import { readBridgeFile } from "./tsc-preload.js";
 
-export const BIOME_BASELINE_PATH = "/workspace/.mjolnir/biome-baseline.json";
+/** Durable Object storage key for the last workspace `rev` Biome processed. */
+export const BIOME_REV_KEY = "mjolnir:biomeRev";
 
-export interface BiomeBaseline {
-  version: 1;
-  files: Record<string, string>;
+export interface VfsQuery {
+  all<Row extends object>(query: string, ...bindings: unknown[]): Row[];
+  one<Row extends object>(query: string, ...bindings: unknown[]): Row | undefined;
+  scalar<T>(query: string, ...bindings: unknown[]): T | undefined;
+}
+
+export interface BiomeRevStore {
+  get(key: string): Promise<unknown>;
+  put(key: string, value: unknown): Promise<unknown>;
 }
 
 export interface ChangedDetectOptions {
   cwd: string;
   globs: readonly string[];
+  vfs?: VfsQuery;
+  revStore?: BiomeRevStore;
+}
+
+export interface ChangedDetectResult {
+  changed: string[];
+  /** Workspace `rev` captured for this scan. `null` when SQLite is unavailable. */
+  nextRev: number | null;
 }
 
 /**
- * Walk the workspace and return matching files whose content hash differs
- * from the recorded baseline. A missing baseline treats every matching file
- * as changed. `node_modules` is never walked.
+ * Return matching files that changed since the last Biome revision cursor.
+ * A missing cursor treats every matching file as changed. Later runs query
+ * `vfs_nodes` for `rev` greater than the cursor and resolve those inodes
+ * through `vfs_dirents`. `vfs_changes` records deletes and rename sources;
+ * those paths are left out of the target list because the file is gone.
+ * `node_modules` is never walked.
  */
 export async function detectChangedBiomeFiles(
   bridge: FsBridge,
   options: ChangedDetectOptions,
-): Promise<{ matching: string[]; changed: string[]; hashes: Record<string, string> }> {
-  const matching = await listMatchingFiles(bridge, options.cwd, options.globs);
-  const hashes: Record<string, string> = {};
-  for (const path of matching) {
-    const bytes = await readBridgeFile(bridge, path);
-    hashes[relativeToWorkspace(path)] = await sha256Hex(bytes ?? new Uint8Array());
+): Promise<ChangedDetectResult> {
+  const nextRev = options.vfs ? readCurrentRev(options.vfs) : null;
+  const lastRev = options.revStore ? await readBiomeRev(options.revStore) : null;
+  if (!options.vfs || lastRev == null || nextRev == null) {
+    return { changed: await listMatchingFiles(bridge, options.cwd, options.globs), nextRev };
   }
-  const baseline = await readBaseline(bridge);
-  if (!baseline) {
-    return { matching, changed: matching, hashes };
-  }
-  const changed = matching.filter((path) => baseline.files[relativeToWorkspace(path)] !== hashes[relativeToWorkspace(path)]);
-  return { matching, changed, hashes };
+  return {
+    changed: changedPathsSince(options.vfs, lastRev, nextRev, options.cwd, options.globs),
+    nextRev,
+  };
 }
 
-export async function writeBiomeBaseline(bridge: FsBridge, hashes: Record<string, string>): Promise<void> {
-  const body = `${JSON.stringify({ version: 1, files: hashes }, null, 2)}\n`;
-  await bridge.call("mkdir", { path: "/workspace/.mjolnir", recursive: true });
-  await bridge.call("write", {
-    path: BIOME_BASELINE_PATH,
-    dataBase64: Buffer.from(body).toString("base64"),
-  });
+export async function writeBiomeRev(store: BiomeRevStore, rev: number): Promise<void> {
+  await store.put(BIOME_REV_KEY, rev);
 }
 
-export async function listMatchingFiles(bridge: FsBridge, cwd: string, globs: readonly string[]): Promise<string[]> {
+export async function readBiomeRev(store: BiomeRevStore): Promise<number | null> {
+  const raw = await store.get(BIOME_REV_KEY);
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw === "string" && raw.trim() !== "") {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+export function vfsFromWorkspace(workspace: unknown): VfsQuery | undefined {
+  if (!workspace || typeof workspace !== "object") return undefined;
+  const direct = asVfsQuery((workspace as { db?: unknown }).db);
+  if (direct) return direct;
+  const fs = (workspace as { fs?: { db?: unknown } }).fs;
+  return asVfsQuery(fs?.db);
+}
+
+export function listMatchingFiles(bridge: FsBridge, cwd: string, globs: readonly string[]): Promise<string[]> {
+  return walkMatching(bridge, cwd, globs);
+}
+
+function readCurrentRev(db: VfsQuery): number | null {
+  try {
+    const rev = db.scalar<number>("SELECT v FROM vfs_meta WHERE k = 'rev'");
+    return typeof rev === "number" && Number.isFinite(rev) ? rev : null;
+  } catch {
+    return null;
+  }
+}
+
+function changedPathsSince(
+  db: VfsQuery,
+  lastRev: number,
+  nextRev: number,
+  cwd: string,
+  globs: readonly string[],
+): string[] {
+  const root = normalizeAbs(cwd);
+  const found = new Set<string>();
+  let rows: Array<{ inode: number; type: string }> = [];
+  try {
+    rows = db.all<{ inode: number; type: string }>(
+      "SELECT inode, type FROM vfs_nodes WHERE rev > ? AND rev <= ? ORDER BY rev",
+      lastRev,
+      nextRev,
+    );
+  } catch {
+    return [];
+  }
+  for (const row of rows) {
+    if (row.type !== "file") continue;
+    for (const path of pathsForInode(db, row.inode)) {
+      if (isBiomeTarget(path, root, globs)) found.add(path);
+    }
+  }
+  // Deletes and rename sources live in vfs_changes. Drop any path that no
+  // longer exists so a stale dirent cannot keep a removed file in the set.
+  try {
+    const deleted = db.all<{ path: string }>(
+      "SELECT path FROM vfs_changes WHERE rev > ? AND rev <= ? AND op = 'delete'",
+      lastRev,
+      nextRev,
+    );
+    for (const row of deleted) found.delete(normalizeAbs(row.path));
+  } catch {
+    // Older stores may not have vfs_changes yet. Live inode paths still stand.
+  }
+  return [...found].sort();
+}
+
+function pathsForInode(db: VfsQuery, inode: number): string[] {
+  if (inode === 1) return ["/"];
+  const out: string[] = [];
+  const walk = (current: number, suffix: string[], depth: number): void => {
+    if (depth > 1000) return;
+    let rows: Array<{ parent_inode: number; name: string }> = [];
+    try {
+      rows = db.all<{ parent_inode: number; name: string }>(
+        "SELECT parent_inode, name FROM vfs_dirents WHERE child_inode = ?",
+        current,
+      );
+    } catch {
+      return;
+    }
+    for (const row of rows) {
+      const next = [row.name, ...suffix];
+      if (row.parent_inode === 1) out.push(`/${next.join("/")}`);
+      else walk(row.parent_inode, next, depth + 1);
+    }
+  };
+  walk(inode, [], 0);
+  return out;
+}
+
+function isBiomeTarget(path: string, cwd: string, globs: readonly string[]): boolean {
+  const normalized = normalizeAbs(path);
+  if (normalized !== cwd && !normalized.startsWith(`${cwd}/`)) return false;
+  const parts = normalized.split("/").filter(Boolean);
+  if (parts.some((part) => shouldSkipDir(part))) return false;
+  const rel = normalized === cwd ? "." : normalized.slice(cwd.length + 1);
+  return matchesAnyGlob(rel, globs) || matchesAnyGlob(relativeToWorkspace(normalized), globs);
+}
+
+async function walkMatching(bridge: FsBridge, cwd: string, globs: readonly string[]): Promise<string[]> {
   const root = normalizeAbs(cwd);
   const found: string[] = [];
   await walk(bridge, root, root, globs, found);
@@ -78,18 +189,6 @@ async function walk(
   }
 }
 
-async function readBaseline(bridge: FsBridge): Promise<BiomeBaseline | null> {
-  const bytes = await readBridgeFile(bridge, BIOME_BASELINE_PATH);
-  if (!bytes) return null;
-  try {
-    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as BiomeBaseline;
-    if (parsed?.version !== 1 || !parsed.files || typeof parsed.files !== "object") return null;
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
 function relativeFrom(root: string, path: string): string {
   if (path === root) return ".";
   return path.startsWith(`${root}/`) ? path.slice(root.length + 1) : path;
@@ -99,7 +198,9 @@ function relativeToWorkspace(path: string): string {
   return path.startsWith("/workspace/") ? path.slice("/workspace/".length) : path.replace(/^\/+/, "");
 }
 
-async function sha256Hex(bytes: Uint8Array): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+function asVfsQuery(value: unknown): VfsQuery | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const db = value as VfsQuery;
+  if (typeof db.all === "function" && typeof db.one === "function" && typeof db.scalar === "function") return db;
+  return undefined;
 }
