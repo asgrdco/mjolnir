@@ -116,7 +116,9 @@ export type BiomeOptions =
       /**
        * When true (the default), `format` / `lint` / `check` with no paths
        * run only on matching files whose workspace `rev` is newer than the
-       * last Biome cursor. `biome ci` still scans every matching file.
+       * last Biome cursor. Setup records that cursor on an empty workspace.
+       * A missing cursor still falls back to every matching file.
+       * `biome ci` still scans every matching file.
        * Pass `.` or explicit paths to ignore the cursor.
        */
       changedOnly?: boolean;
@@ -233,6 +235,7 @@ export interface CreateMjolnirOptions {
    * container. `globs` selects which workspace files count as Biome inputs.
    * `changedOnly` (default true) runs path-less commands on matching files
    * whose Durable Object `vfs_nodes.rev` is newer than the stored cursor.
+   * Setup records that cursor before the first files are written.
    */
   biome?: false | { globs?: string[]; changedOnly?: boolean };
   commands?: CommandCustomization;

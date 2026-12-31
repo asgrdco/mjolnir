@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { resetWorkerCliHandlers } from "../src/node/cli-handlers.js";
-import { detectChangedBiomeFiles, writeBiomeRev } from "../src/node/biome-changed.js";
+import { BIOME_REV_KEY, detectChangedBiomeFiles, seedBiomeCursor, writeBiomeRev } from "../src/node/biome-changed.js";
 import { memoryVfs } from "./biome-vfs.js";
 import { parseBiomeArgs, unsupportedBiomeReason } from "../src/node/biome-cli.js";
 import { biomeCommand, ensureBiomeHandler, findWasmBundler, resetBiomeHandlerForTests } from "../src/node/biome-command.js";
@@ -82,6 +82,61 @@ describe("biome globs and CLI parsing", () => {
 });
 
 describe("changed-file glob detection", () => {
+  it("seeds the cursor on an empty workspace so later writes are the only targets", async () => {
+    const { fs, bridge: live } = await workspaceWithBiome({});
+    const vfs = memoryVfs();
+    expect(await vfs.store.get(BIOME_REV_KEY)).toBeUndefined();
+    const seeded = await seedBiomeCursor(vfs.db, vfs.store);
+    expect(seeded).toBe(vfs.rev());
+    expect(await vfs.store.get(BIOME_REV_KEY)).toBe(vfs.rev());
+
+    await fs.mkdir("/workspace/src", { recursive: true });
+    await fs.writeFile("/workspace/biome.json", JSON.stringify({ formatter: { enabled: true } }));
+    await fs.writeFile("/workspace/src/keep.ts", "export const keep = 1;\n");
+    await fs.writeFile("/workspace/src/edit.ts", "export const edit = 1;\n");
+    await fs.writeFile("/workspace/notes.md", "# notes\n");
+    vfs.writeFile("/workspace/biome.json");
+    vfs.writeFile("/workspace/src/keep.ts");
+    vfs.writeFile("/workspace/src/edit.ts");
+    vfs.writeFile("/workspace/notes.md");
+
+    const snapshot = await preloadBiomeSnapshot(live, {
+      cwd: "/workspace",
+      args: ["check"],
+      globs: DEFAULT_BIOME_GLOBS,
+      changedOnly: true,
+      vfs: vfs.db,
+      revStore: vfs.store,
+    });
+    expect(snapshot.targets).toEqual(["/workspace/biome.json", "/workspace/src/edit.ts", "/workspace/src/keep.ts"]);
+    expect(snapshot.loadedPaths.sort()).toEqual(["/workspace/biome.json", "/workspace/src/edit.ts", "/workspace/src/keep.ts"]);
+    expect(snapshot.loadedPaths).toHaveLength(3);
+    expect(snapshot.loadedPaths).not.toContain("/workspace/notes.md");
+  }, 30000);
+
+  it("leaves a missing cursor unset when the workspace already has files", async () => {
+    const { bridge: live } = await workspaceWithBiome({
+      "/workspace/src/keep.ts": "export const keep = 1;\n",
+      "/workspace/src/edit.ts": "export const edit = 1;\n",
+    });
+    const vfs = memoryVfs();
+    vfs.writeFile("/workspace/src/keep.ts");
+    vfs.writeFile("/workspace/src/edit.ts");
+    expect(await seedBiomeCursor(vfs.db, vfs.store)).toBeNull();
+    expect(await vfs.store.get(BIOME_REV_KEY)).toBeUndefined();
+    const detected = await detectChangedBiomeFiles(live, {
+      cwd: "/workspace",
+      globs: DEFAULT_BIOME_GLOBS,
+      vfs: vfs.db,
+      revStore: vfs.store,
+    });
+    expect(detected.changed).toEqual([
+      "/workspace/package.json",
+      "/workspace/src/edit.ts",
+      "/workspace/src/keep.ts",
+    ]);
+  }, 30000);
+
   it("loads only files whose vfs rev is newer than the cursor", async () => {
     const { fs, bridge: live } = await workspaceWithBiome({
       "/workspace/biome.json": JSON.stringify({ formatter: { enabled: true } }),
@@ -116,9 +171,56 @@ describe("changed-file glob detection", () => {
       revStore: vfs.store,
     });
     expect(snapshot.targets).toEqual(["/workspace/src/edit.ts"]);
-    expect(snapshot.loadedPaths).toEqual(expect.arrayContaining(["/workspace/src/edit.ts", "/workspace/biome.json"]));
+    expect(snapshot.loadedPaths.sort()).toEqual(["/workspace/biome.json", "/workspace/src/edit.ts"]);
+    expect(snapshot.loadedPaths).toHaveLength(2);
     expect(snapshot.loadedPaths).not.toContain("/workspace/src/keep.ts");
     expect(snapshot.loadedPaths).not.toContain("/workspace/notes.md");
+  }, 30000);
+
+  it("loads only explicit file paths plus biome.json, and only files under a directory argument", async () => {
+    const { bridge: live } = await workspaceWithBiome({
+      "/workspace/biome.json": JSON.stringify({
+        formatter: { enabled: true },
+        extends: ["./biome.shared.json"],
+      }),
+      "/workspace/biome.shared.json": JSON.stringify({ formatter: { indentStyle: "space" } }),
+      "/workspace/src/keep.ts": "export const keep = 1;\n",
+      "/workspace/src/edit.ts": "export const edit = 1;\n",
+      "/workspace/lib/other.ts": "export const other = 1;\n",
+      "/workspace/notes.md": "# notes\n",
+    });
+
+    const explicit = await preloadBiomeSnapshot(live, {
+      cwd: "/workspace",
+      args: ["check", "src/edit.ts"],
+      globs: DEFAULT_BIOME_GLOBS,
+      changedOnly: true,
+    });
+    expect(explicit.targets).toEqual(["/workspace/src/edit.ts"]);
+    expect(explicit.loadedPaths.sort()).toEqual([
+      "/workspace/biome.json",
+      "/workspace/biome.shared.json",
+      "/workspace/src/edit.ts",
+    ]);
+    expect(explicit.loadedPaths).toHaveLength(3);
+    expect(explicit.loadedPaths).not.toContain("/workspace/src/keep.ts");
+    expect(explicit.loadedPaths).not.toContain("/workspace/lib/other.ts");
+
+    const directory = await preloadBiomeSnapshot(live, {
+      cwd: "/workspace",
+      args: ["check", "src"],
+      globs: DEFAULT_BIOME_GLOBS,
+      changedOnly: true,
+    });
+    expect(directory.targets).toEqual(["/workspace/src/edit.ts", "/workspace/src/keep.ts"]);
+    expect(directory.loadedPaths.sort()).toEqual([
+      "/workspace/biome.json",
+      "/workspace/biome.shared.json",
+      "/workspace/src/edit.ts",
+      "/workspace/src/keep.ts",
+    ]);
+    expect(directory.loadedPaths).not.toContain("/workspace/lib/other.ts");
+    expect(directory.loadedPaths).not.toContain("/workspace/notes.md");
   }, 30000);
 
   it("drops deleted paths from vfs_changes and follows a rename", async () => {

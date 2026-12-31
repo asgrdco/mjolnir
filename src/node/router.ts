@@ -12,7 +12,7 @@ import { runTscJob } from "./tsc-job.js";
 import { buildTscLauncher } from "./tsc-launcher.js";
 import { wrapCompilerModule, type TscRunInput, type TscRunResult } from "./tsc-runtime.js";
 import { tscRunnerSource } from "./generated/tsc-runner-source.js";
-import { vfsFromWorkspace } from "./biome-changed.js";
+import { seedBiomeCursor, vfsFromWorkspace } from "./biome-changed.js";
 import { runBiomeJob, type BiomeWorkerPayload } from "./biome-job.js";
 import { buildBiomeLauncher } from "./biome-launcher.js";
 import { biomeRunnerSource } from "./generated/biome-runner-source.js";
@@ -206,6 +206,14 @@ export class MjolnirRouter extends RpcTarget {
     }
     this.sessions.set(token, bridge);
     try {
+      const vfs = await this.workspaceVfs();
+      if (vfs) {
+        try {
+          await seedBiomeCursor(vfs, this.deps.storage);
+        } catch {
+          // Missing cursor falls back to a matching-file scan.
+        }
+      }
       const result = await runBiomeJob(
         bridge,
         {
@@ -216,7 +224,7 @@ export class MjolnirRouter extends RpcTarget {
           cwd: request.cwd,
           globs: request.globs,
           changedOnly: request.changedOnly,
-          vfs: await this.workspaceVfs(),
+          vfs,
           revStore: this.deps.storage,
         },
         (payload) => this.runBiomeWorker(token, payload),

@@ -110,6 +110,7 @@ async function resolveTargets(
         const nested = await listMatchingFiles(bridge, full, options.globs);
         out.push(...nested);
       } else if (stated.stat?.kind === "file") {
+        // Explicit file arguments load that file only. Do not walk siblings.
         out.push(full);
       }
     }

@@ -30,6 +30,23 @@ export interface ChangedDetectResult {
 }
 
 /**
+ * Record the current workspace `rev` when the store has no cursor and the
+ * VFS has no files yet. That is the workspace-setup point: a later clone or
+ * write gets a higher `rev` and shows up as changed, without a tree walk.
+ * If files already exist and there is no cursor, leave the cursor unset so
+ * the first path-less run can fall back to a full matching-file scan.
+ */
+export async function seedBiomeCursor(vfs: VfsQuery, store: BiomeRevStore): Promise<number | null> {
+  const existing = await readBiomeRev(store);
+  if (existing != null) return existing;
+  if (workspaceHasFiles(vfs)) return null;
+  const rev = readCurrentRev(vfs);
+  if (rev == null) return null;
+  await writeBiomeRev(store, rev);
+  return rev;
+}
+
+/**
  * Return matching files that changed since the last Biome revision cursor.
  * A missing cursor treats every matching file as changed. Later runs query
  * `vfs_nodes` for `rev` greater than the cursor and resolve those inodes
@@ -76,6 +93,14 @@ export function vfsFromWorkspace(workspace: unknown): VfsQuery | undefined {
 
 export function listMatchingFiles(bridge: FsBridge, cwd: string, globs: readonly string[]): Promise<string[]> {
   return walkMatching(bridge, cwd, globs);
+}
+
+function workspaceHasFiles(db: VfsQuery): boolean {
+  try {
+    return db.one<{ present: number }>("SELECT 1 AS present FROM vfs_nodes WHERE type = 'file' LIMIT 1") != null;
+  } catch {
+    return true;
+  }
 }
 
 function readCurrentRev(db: VfsQuery): number | null {
