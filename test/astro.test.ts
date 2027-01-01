@@ -8,8 +8,8 @@ import {
   resetAstroHandlerForTests,
   setAstroEnabled,
 } from "../src/node/astro-command.js";
-import { astroRootArg, projectNeedsAstroFallback, unsupportedAstroReason } from "../src/node/astro-detect.js";
-import { hashTransform, jpegSize, shorthash } from "../src/node/astro-hash.js";
+import { astroRootArg, projectNeedsAstroFallback, unsupportedAstroConfig, unsupportedAstroReason } from "../src/node/astro-detect.js";
+import { hashTransform, imageSize, jpegSize, shorthash } from "../src/node/astro-hash.js";
 import { collectWorkerModules } from "../src/node/astro-modules.js";
 import { discoverPages, normalizedFilename, pageRoute } from "../src/node/astro-pages.js";
 import { resolveAstroSpecifier } from "../src/node/astro-resolve.js";
@@ -86,14 +86,19 @@ describe("astro page discovery", () => {
     });
     expect(pageRoute("/workspace/src/pages/about.astro", "about.astro").outfile).toBe("about/index.html");
     expect(pageRoute("/workspace/src/pages/blog/index.astro", "blog/index.astro").outfile).toBe("blog/index.html");
+    expect(pageRoute("/workspace/src/pages/404.astro", "404.astro").outfile).toBe("404.html");
+    expect(pageRoute("/workspace/src/pages/500.astro", "500.astro").outfile).toBe("500.html");
     expect(normalizedFilename("/workspace", "/workspace/src/pages/index.astro")).toBe("/src/pages/index.astro");
     const reader = memoryReader({
       "/workspace/src/pages/index.astro": "<html></html>",
       "/workspace/src/pages/about.astro": "<html></html>",
       "/workspace/src/pages/blog/index.astro": "<html></html>",
+      "/workspace/src/pages/404.astro": "<html></html>",
+      "/workspace/src/pages/_draft.astro": "<html></html>",
+      "/workspace/src/pages/_components/Card.astro": "<html></html>",
     });
     const pages = await discoverPages(reader, "/workspace");
-    expect(pages.map((page) => page.outfile)).toEqual(["index.html", "about/index.html", "blog/index.html"]);
+    expect(pages.map((page) => page.outfile)).toEqual(["index.html", "404.html", "about/index.html", "blog/index.html"]);
   });
 });
 
@@ -128,6 +133,26 @@ describe("astro project fallback", () => {
     ).toBe("adapter");
     const { ["/site/node_modules/lightningcss-wasm/lightningcss_node.wasm"]: _, ...missing } = supported;
     expect(await projectNeedsAstroFallback(memoryReader(missing), "/site")).toBe("missing-lightningcss-wasm");
+    expect(await projectNeedsAstroFallback(memoryReader({ ...supported, "/site/src/pages/sitemap.xml.ts": "export function GET() {}" }), "/site")).toBe(
+      "unsupported-page",
+    );
+    expect(
+      await projectNeedsAstroFallback(memoryReader({ ...supported, "/site/src/pages/index.astro": 'import "../styles/global.css";\n<html></html>' }), "/site"),
+    ).toBe("css-import");
+    expect(
+      await projectNeedsAstroFallback(
+        memoryReader({
+          ...supported,
+          "/site/astro.config.mjs": `import asgardSite from "@asgrd/site";\nimport { defineConfig } from "astro/config";\nexport default defineConfig({ base: "/docs", integrations: [asgardSite()] });\n`,
+        }),
+        "/site",
+      ),
+    ).toBe("config:base");
+    expect(
+      unsupportedAstroConfig(
+        `import asgardSite from "@asgrd/site";\nimport sitemap from "@astrojs/sitemap";\nexport default defineConfig({ integrations: [asgardSite({ pages: ["a"] }), sitemap()] });\n`,
+      ),
+    ).toBe("integration:sitemap");
   });
 });
 
@@ -176,6 +201,20 @@ describe("astro image helpers", () => {
       0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x01, 0x90, 0x02, 0x58, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
     ]);
     expect(jpegSize(jpeg)).toEqual({ width: 600, height: 400 });
+  });
+
+  it("reads PNG dimensions", () => {
+    const png = new Uint8Array(24);
+    png.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+    png[16] = 0;
+    png[17] = 0;
+    png[18] = 0;
+    png[19] = 32;
+    png[20] = 0;
+    png[21] = 0;
+    png[22] = 0;
+    png[23] = 16;
+    expect(imageSize(png, "logo.png")).toEqual({ width: 32, height: 16 });
   });
 });
 

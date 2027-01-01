@@ -5,7 +5,7 @@ export interface ResolveReader {
   read(path: string): Promise<Uint8Array | null>;
 }
 
-const CONDITIONS = ["workerd", "worker", "import", "module", "browser", "development", "default"];
+const CONDITIONS = ["workerd", "worker", "import", "module", "production", "browser", "default"];
 const EXTENSIONS = ["", ".js", ".mjs", ".cjs", ".ts", ".mts", ".astro", ".json", ".css", ".wasm"];
 
 /** Node-style resolve with package `exports`, `imports`, self-references, and symlinks. */

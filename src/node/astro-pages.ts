@@ -13,7 +13,7 @@ export interface PageReader {
   readdir(path: string): Promise<Array<{ name: string; kind: string }> | null>;
 }
 
-/** Discover static `.astro` pages under `src/pages`. Dynamic `[param]` files are omitted. */
+/** Discover static `.astro` pages under `src/pages`. Dynamic `[param]` files and `_` private paths are omitted. */
 export async function discoverPages(reader: PageReader, root: string): Promise<PageRoute[]> {
   const pagesDir = posix.join(root, "src/pages");
   const files: string[] = [];
@@ -22,6 +22,7 @@ export async function discoverPages(reader: PageReader, root: string): Promise<P
   for (const file of files) {
     if (!file.endsWith(".astro")) continue;
     const rel = file.slice(pagesDir.length + 1);
+    if (isPrivatePagePath(rel)) continue;
     if (rel.includes("[") || rel.includes("]")) continue;
     routes.push(pageRoute(file, rel));
   }
@@ -29,8 +30,16 @@ export async function discoverPages(reader: PageReader, root: string): Promise<P
   return routes;
 }
 
+/** Astro ignores any `src/pages` segment that starts with `_`. */
+export function isPrivatePagePath(rel: string): boolean {
+  return rel.split("/").some((part) => part.startsWith("_"));
+}
+
 export function pageRoute(file: string, rel: string): PageRoute {
   const withoutExt = rel.replace(/\.astro$/, "");
+  if (withoutExt === "404" || withoutExt === "500") {
+    return { file, route: `/${withoutExt}`, outfile: `${withoutExt}.html` };
+  }
   const parts = withoutExt.split("/").filter(Boolean);
   const last = parts[parts.length - 1] ?? "index";
   const dirs = last === "index" ? parts.slice(0, -1) : parts;

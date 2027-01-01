@@ -79,7 +79,7 @@ export async function collectWorkerModules(
         if (bytes) {
           // Keep the original specifier so Worker Loader can satisfy
           // `@rolldown/workerd/rolldown.wasm` under that exact name.
-          modules[spec] = { wasm: bytes.slice(0) };
+          modules[spec] = { wasm: bytes };
           continue;
         }
       }
@@ -92,7 +92,7 @@ export async function collectWorkerModules(
       if (!resolved) continue;
       if (resolved.endsWith(".wasm") && wasm[resolved]) {
         const wasmName = `w${Object.keys(modules).length}.wasm`;
-        modules[wasmName] = { wasm: wasm[resolved]!.slice(0) };
+        modules[wasmName] = { wasm: wasm[resolved]! };
         replacements.push({ start: specStart, end: specStart + spec.length, text: `./${wasmName}` });
         continue;
       }

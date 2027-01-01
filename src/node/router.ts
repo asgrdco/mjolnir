@@ -268,7 +268,7 @@ export class MjolnirRouter extends RpcTarget {
         try {
           const modules: WorkerCode["modules"] = {};
           for (const [name, mod] of Object.entries(launch.modules)) {
-            if (mod.wasm) modules[name] = { wasm: mod.wasm.slice(0) };
+            if (mod.wasm) modules[name] = { wasm: mod.wasm };
             else modules[name] = { js: mod.js ?? "" };
           }
           const code: WorkerCode = {

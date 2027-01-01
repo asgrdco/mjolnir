@@ -120,3 +120,69 @@ export function imageFormat(path: string): string {
   if (ext === "jpeg") return "jpg";
   return ext || "jpg";
 }
+
+/** Intrinsic size for the image formats the passthrough builder accepts. */
+export function imageSize(bytes: Uint8Array, path: string): { width: number; height: number } | null {
+  return jpegSize(bytes) ?? pngSize(bytes) ?? gifSize(bytes) ?? webpSize(bytes) ?? svgSize(bytes, path);
+}
+
+function pngSize(bytes: Uint8Array): { width: number; height: number } | null {
+  if (bytes.length < 24) return null;
+  if (bytes[0] !== 0x89 || bytes[1] !== 0x50 || bytes[2] !== 0x4e || bytes[3] !== 0x47) return null;
+  return { width: readU32(bytes, 16), height: readU32(bytes, 20) };
+}
+
+function gifSize(bytes: Uint8Array): { width: number; height: number } | null {
+  if (bytes.length < 10) return null;
+  const header = String.fromCharCode(bytes[0] ?? 0, bytes[1] ?? 0, bytes[2] ?? 0, bytes[3] ?? 0, bytes[4] ?? 0, bytes[5] ?? 0);
+  if (header !== "GIF87a" && header !== "GIF89a") return null;
+  return { width: (bytes[6] ?? 0) | ((bytes[7] ?? 0) << 8), height: (bytes[8] ?? 0) | ((bytes[9] ?? 0) << 8) };
+}
+
+function webpSize(bytes: Uint8Array): { width: number; height: number } | null {
+  if (bytes.length < 30) return null;
+  const riff = String.fromCharCode(bytes[0] ?? 0, bytes[1] ?? 0, bytes[2] ?? 0, bytes[3] ?? 0);
+  const webp = String.fromCharCode(bytes[8] ?? 0, bytes[9] ?? 0, bytes[10] ?? 0, bytes[11] ?? 0);
+  if (riff !== "RIFF" || webp !== "WEBP") return null;
+  const chunk = String.fromCharCode(bytes[12] ?? 0, bytes[13] ?? 0, bytes[14] ?? 0, bytes[15] ?? 0);
+  if (chunk === "VP8X" && bytes.length >= 30) {
+    const width = 1 + ((bytes[24] ?? 0) | ((bytes[25] ?? 0) << 8) | ((bytes[26] ?? 0) << 16));
+    const height = 1 + ((bytes[27] ?? 0) | ((bytes[28] ?? 0) << 8) | ((bytes[29] ?? 0) << 16));
+    return { width, height };
+  }
+  if (chunk === "VP8 " && bytes.length >= 30) {
+    const width = ((bytes[26] ?? 0) | ((bytes[27] ?? 0) << 8)) & 0x3fff;
+    const height = ((bytes[28] ?? 0) | ((bytes[29] ?? 0) << 8)) & 0x3fff;
+    return { width, height };
+  }
+  if (chunk === "VP8L" && bytes.length >= 25) {
+    const bits = (bytes[21] ?? 0) | ((bytes[22] ?? 0) << 8) | ((bytes[23] ?? 0) << 16) | ((bytes[24] ?? 0) << 24);
+    return { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 };
+  }
+  return null;
+}
+
+function svgSize(bytes: Uint8Array, path: string): { width: number; height: number } | null {
+  if (!path.toLowerCase().endsWith(".svg")) return null;
+  const text = new TextDecoder().decode(bytes);
+  const width = svgLength(text, "width");
+  const height = svgLength(text, "height");
+  if (width && height) return { width, height };
+  const viewBox = /viewBox\s*=\s*["']\s*([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s*["']/i.exec(text);
+  if (!viewBox) return null;
+  const boxWidth = Number(viewBox[3]);
+  const boxHeight = Number(viewBox[4]);
+  if (!Number.isFinite(boxWidth) || !Number.isFinite(boxHeight) || boxWidth <= 0 || boxHeight <= 0) return null;
+  return { width: Math.round(boxWidth), height: Math.round(boxHeight) };
+}
+
+function svgLength(text: string, name: string): number | null {
+  const match = new RegExp(`\\b${name}\\s*=\\s*["']\\s*([\\d.]+)`, "i").exec(text);
+  if (!match) return null;
+  const value = Number(match[1]);
+  return Number.isFinite(value) && value > 0 ? Math.round(value) : null;
+}
+
+function readU32(bytes: Uint8Array, offset: number): number {
+  return ((bytes[offset] ?? 0) << 24) | ((bytes[offset + 1] ?? 0) << 16) | ((bytes[offset + 2] ?? 0) << 8) | (bytes[offset + 3] ?? 0);
+}

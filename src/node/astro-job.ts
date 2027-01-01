@@ -1,8 +1,8 @@
 import { Buffer } from "node:buffer";
 
 import { findWasmPaths, projectNeedsAstroFallback, type DetectReader } from "./astro-detect.js";
-import { hashTransform, imageFormat, jpegSize, propsToFilename } from "./astro-hash.js";
-import { collectWorkerModules } from "./astro-modules.js";
+import { hashTransform, imageFormat, imageSize, propsToFilename } from "./astro-hash.js";
+import { collectWorkerModules, findStaticImports } from "./astro-modules.js";
 import { discoverPages, listPublicFiles, normalizedFilename } from "./astro-pages.js";
 import { resolveAstroSpecifier } from "./astro-resolve.js";
 import {
@@ -92,16 +92,25 @@ export async function runAstroJob(
   const compiledMap = Object.fromEntries(compiled.files.map((file) => [file.filename, cleanCompiled(file.code)]));
   const cssByFile = Object.fromEntries(compiled.files.map((file) => [file.filename, file.css]));
 
+  const extra = await compileReachableAstro(reader, input.root, compiledMap, launch, compilerWasm);
+  if (extra.fallback) return { stdout: "", stderr: "", exitCode: 0, fallback: extra.fallback };
+  if (extra.error) return { stdout: "", stderr: `astro: ${extra.error}\n`, exitCode: 1 };
+  Object.assign(compiledMap, extra.compiled);
+  Object.assign(cssByFile, extra.css);
+
   const imageMeta: Record<string, { width: number; height: number; format: string }> = {};
-  await fillImageMeta(reader, input.root, imageMeta);
+  const imageFallback = await fillImageMeta(reader, input.root, imageMeta);
+  if (imageFallback) return { stdout: "", stderr: "", exitCode: 0, fallback: imageFallback };
 
   const outputs = new Map<string, Uint8Array>();
+  const rolldownGraph = await rolldownModules(reader, input.root, rolldownWasm);
+  const cssGraph = await cssModules(reader, input.root, cssWasm);
 
   for (const page of pages) {
     const bundled = (await launch({
       id: `bundle-${page.route}`,
       compatibilityDate: "2026-06-17",
-      ...(await rolldownModules(reader, input.root, rolldownWasm)),
+      ...rolldownGraph,
       body: {
         root: input.root,
         pageFile: page.file,
@@ -113,9 +122,12 @@ export async function runAstroJob(
       },
     })) as {
       files?: Array<{ fileName: string; code?: string; sourceBase64?: string; type: string }>;
-      images?: Array<[string, { ref: string; meta: { width: number; height: number; format: string }; fsPath: string }]>;
+      images?: Array<[string, { ref: string; fileName?: string; meta: { width: number; height: number; format: string }; fsPath: string }]>;
       error?: string;
     };
+    if (bundled.error?.includes("uncompiled-astro:") || bundled.error?.includes("css-import:")) {
+      return { stdout: "", stderr: "", exitCode: 0, fallback: bundled.error.includes("css-import:") ? "css-import" : "uncompiled-astro" };
+    }
     if (bundled.error || !bundled.files) {
       return { stdout: "", stderr: `astro: ${bundled.error ?? "bundle failed"}\n`, exitCode: 1 };
     }
@@ -128,14 +140,20 @@ export async function runAstroJob(
       }
     }
     let code = chunk.code;
+    const emittedByPath = new Map<string, { fileName: string; bytes: Uint8Array }>();
     for (const [fsPath, info] of bundled.images ?? []) {
-      const emitted = [...assets.values()].find((asset) => asset.fileName.includes(posix.basename(fsPath).replace(/\.[^.]+$/, ""))) ?? [...assets.values()][0];
-      const url = emitted ? `/${emitted.fileName.replace(/^\//, "")}` : `/_astro/${posix.basename(fsPath)}`;
+      const fileName = info.fileName;
+      const emitted = fileName ? assets.get(fileName) : undefined;
+      if (!fileName || !emitted) {
+        return { stdout: "", stderr: `astro: missing emitted asset for ${fsPath}\n`, exitCode: 1 };
+      }
+      const url = `/${fileName.replace(/^\//, "")}`;
       code = code.replaceAll(`__ASTRO_ASSET_${fsPath}__`, url);
-      if (emitted) assets.set(url, emitted);
+      emittedByPath.set(fsPath, emitted);
+      emittedByPath.set(url, emitted);
     }
 
-    const usedCss = collectPageCss(page.file, compiledMap, cssByFile, content.css ?? "");
+    const usedCss = await collectPageCss(reader, input.root, page.file, compiledMap, cssByFile, content.css ?? "");
 
     const rendered = (await launch({
       id: `render-${page.route}`,
@@ -151,16 +169,20 @@ export async function runAstroJob(
     }
 
     const sheets = usedCss.split("\n\u0000\n");
+    const designSheet = sheets[0] ?? "";
+    const pageSheet = sheets.slice(1).join("");
     const minified = (await launch({
       id: `css-${page.route}`,
-      ...(await cssModules(reader, input.root, cssWasm)),
-      body: { pages: Object.fromEntries(sheets.map((sheet, index) => [`${page.route}:${index}`, sheet])) },
+      ...cssGraph,
+      body: { pages: { [`${page.route}:design`]: designSheet, [`${page.route}:page`]: pageSheet } },
     })) as { pages?: Record<string, string>; error?: string };
     if (minified.error || !minified.pages) {
       return { stdout: "", stderr: `astro: ${minified.error ?? "css failed"}\n`, exitCode: 1 };
     }
     let html = rendered.html;
-    const css = sheets.map((_, index) => minified.pages?.[`${page.route}:${index}`] ?? "").join("");
+    const designCss = minified.pages[`${page.route}:design`] ?? "";
+    const pageCss = pageSheet.trim() ? (minified.pages[`${page.route}:page`] ?? "") : "";
+    const css = `${designCss}${pageCss}`;
     if (css.trim()) html = html.replace("</head>", `<style>${css}</style></head>`);
 
     for (const image of rendered.images ?? []) {
@@ -169,10 +191,16 @@ export async function runAstroJob(
       const bytes = await readBridgeFile(bridge, original.startsWith("/") ? original : posix.join(input.root, original));
       if (!bytes) continue;
       const transformHash = image.hash || hashTransform({ src: image.originalPath, width: undefined, height: undefined }, "astro/assets/services/noop", ["src"]);
-      const emittedName = [...assets.keys()].find((name) => name.includes(posix.basename(original).replace(/\.[^.]+$/, "")));
-      const bundlerFile = emittedName ? assets.get(emittedName) : undefined;
-      const finalPath = image.finalPath || propsToFilename(bundlerFile ? `/${bundlerFile.fileName}` : image.originalPath || original, transformHash);
-      html = html.replaceAll(bundlerFile ? `/${bundlerFile.fileName.replace(/^\//, "")}` : "", finalPath);
+      const bundlerFile =
+        emittedByPath.get(original) ??
+        emittedByPath.get(original.startsWith("/") ? original : posix.join(input.root, original)) ??
+        [...emittedByPath.entries()].find(([key]) => key === original || key.endsWith(original))?.[1];
+      if (!bundlerFile) {
+        return { stdout: "", stderr: `astro: missing bundled image for ${original}\n`, exitCode: 1 };
+      }
+      const currentUrl = `/${bundlerFile.fileName.replace(/^\//, "")}`;
+      const finalPath = image.finalPath || propsToFilename(currentUrl, transformHash);
+      if (currentUrl) html = html.replaceAll(currentUrl, finalPath);
       outputs.set(finalPath.replace(/^\//, ""), bytes);
     }
 
@@ -184,7 +212,8 @@ export async function runAstroJob(
     if (bytes) outputs.set(file.to, bytes);
   }
 
-  await writeDist(bridge, input.root, outputs);
+  const written = await writeDist(bridge, input.root, outputs);
+  if (written) return { stdout: "", stderr: `astro: ${written}\n`, exitCode: 1 };
   const lines = [
     `astro  worker build`,
     ` output: static`,
@@ -219,26 +248,28 @@ function rewriteContentModule(source: string, root: string): string {
   });
 }
 
-function collectPageCss(
+async function collectPageCss(
+  reader: DetectReader,
+  root: string,
   pageFile: string,
   compiled: Record<string, string>,
   cssByFile: Record<string, string[]>,
   design: string,
-): string {
+): Promise<string> {
   const seen = new Set<string>();
   const parts = [design];
-  const stack = [pageFile];
-  while (stack.length) {
-    const file = stack.pop()!;
-    if (seen.has(file)) continue;
+  async function visit(file: string): Promise<void> {
+    if (seen.has(file)) return;
     seen.add(file);
-    for (const css of cssByFile[file] ?? []) parts.push(css);
-    const code = compiled[file] ?? "";
-    for (const match of code.matchAll(/from\s+["']([^"']+)["']/g)) {
-      const spec = match[1] ?? "";
-      if (spec.endsWith(".astro") && compiled[spec]) stack.push(spec);
+    const code = compiled[file] ?? (await readText(reader, file)) ?? "";
+    for (const hit of findStaticImports(code)) {
+      const resolved = await resolveAstroSpecifier(reader as never, file, hit.spec, root);
+      if (!resolved || resolved.includes("/node_modules/astro/")) continue;
+      if (compiled[resolved] || resolved.endsWith(".astro") || /\.[cm]?[jt]s$/.test(resolved)) await visit(resolved);
     }
+    for (const css of cssByFile[file] ?? []) parts.push(css);
   }
+  await visit(pageFile);
   return parts.filter(Boolean).join("\n\u0000\n");
 }
 
@@ -278,7 +309,7 @@ async function rolldownModules(reader: DetectReader, root: string, wasm: ArrayBu
       graph.modules[name] = { js: "export {};\n" };
     }
   }
-  graph.modules["@rolldown/workerd/rolldown.wasm"] = { wasm: wasm.slice(0) };
+  graph.modules["@rolldown/workerd/rolldown.wasm"] = { wasm };
   return { mainModule: "bundle.js", modules: graph.modules };
 }
 
@@ -290,6 +321,82 @@ async function cssModules(reader: DetectReader, root: string, wasm: ArrayBuffer)
     wasm: { "./lightningcss.wasm": wasm, "lightningcss.wasm": wasm },
   });
   return { mainModule: "css.js", modules: graph.modules };
+}
+
+async function compileReachableAstro(
+  reader: DetectReader,
+  root: string,
+  compiledMap: Record<string, string>,
+  launch: AstroWorkerLaunch,
+  compilerWasm: ArrayBuffer,
+): Promise<{ compiled: Record<string, string>; css: Record<string, string[]>; fallback?: string; error?: string }> {
+  const compiled: Record<string, string> = {};
+  const css: Record<string, string[]> = {};
+  const seen = new Set<string>(Object.keys(compiledMap));
+  const queue = [...Object.keys(compiledMap)];
+  const missing: Array<{ path: string; source: string }> = [];
+
+  while (queue.length) {
+    const file = queue.pop()!;
+    const code = compiledMap[file] ?? compiled[file] ?? (await readText(reader, file));
+    if (!code) continue;
+    for (const hit of findStaticImports(code)) {
+      if (hit.spec.startsWith("node:") || hit.spec.startsWith("astro:") || hit.spec.startsWith("asgard:") || hit.spec.startsWith("virtual:")) {
+        continue;
+      }
+      const resolved = await resolveAstroSpecifier(reader as never, file, hit.spec, root);
+      if (!resolved) {
+        if (hit.spec.endsWith(".astro") && !hit.spec.includes("${")) return { compiled, css, fallback: "uncompiled-astro" };
+        continue;
+      }
+      if (seen.has(resolved)) continue;
+      seen.add(resolved);
+      if (resolved.endsWith(".astro")) {
+        const source = await readText(reader, resolved);
+        if (!source) return { compiled, css, fallback: "uncompiled-astro" };
+        missing.push({ path: resolved, source });
+      } else if (/\.[cm]?[jt]s$/.test(resolved)) {
+        queue.push(resolved);
+      }
+    }
+  }
+
+  if (!missing.length) return { compiled, css };
+  const result = (await launch({
+    id: "compile-extra",
+    ...(await compilerModules(reader, root, compilerWasm)),
+    body: {
+      files: missing.map((file) => ({
+        filename: file.path,
+        normalizedFilename: normalizedFilename(root, file.path),
+        source: file.source,
+      })),
+    },
+  })) as { files?: Array<{ filename: string; code: string; css: string[]; scripts: unknown[] }>; error?: string };
+  if (result.error || !result.files) return { compiled, css, error: result.error ?? "compile failed" };
+  for (const file of result.files) {
+    const scripts = (file.scripts ?? []) as Array<{ code?: string } | string>;
+    if (!file.filename.includes("/node_modules/") && scripts.some((script) => (typeof script === "string" ? script : script.code)?.trim())) {
+      return { compiled, css, fallback: "hoisted-script" };
+    }
+    compiled[file.filename] = cleanCompiled(file.code);
+    css[file.filename] = file.css;
+    compiledMap[file.filename] = compiled[file.filename]!;
+    queue.push(file.filename);
+  }
+  if (queue.length) {
+    const again = await compileReachableAstro(reader, root, compiledMap, launch, compilerWasm);
+    Object.assign(compiled, again.compiled);
+    Object.assign(css, again.css);
+    return { compiled, css, fallback: again.fallback, error: again.error };
+  }
+  return { compiled, css };
+}
+
+async function readText(reader: DetectReader, path: string): Promise<string | null> {
+  const bytes = await reader.read(path);
+  if (!bytes) return null;
+  return new TextDecoder().decode(bytes);
 }
 
 async function collectAstroSources(reader: DetectReader, root: string): Promise<Array<{ path: string; source: string }>> {
@@ -319,7 +426,7 @@ async function fillImageMeta(
   reader: DetectReader,
   root: string,
   out: Record<string, { width: number; height: number; format: string }>,
-): Promise<void> {
+): Promise<string | null> {
   const files: string[] = [];
   await walkAll(reader, posix.join(root, "content"), files);
   await walkAll(reader, posix.join(root, "src"), files);
@@ -327,9 +434,11 @@ async function fillImageMeta(
     if (!/\.(png|jpe?g|gif|webp|svg)$/i.test(file)) continue;
     const bytes = await reader.read(file);
     if (!bytes) continue;
-    const size = jpegSize(bytes) ?? { width: 0, height: 0 };
+    const size = imageSize(bytes, file);
+    if (!size) return "image-size";
     out[file] = { width: size.width, height: size.height, format: imageFormat(file) };
   }
+  return null;
 }
 
 async function walkAll(reader: DetectReader, dir: string, out: string[]): Promise<void> {
@@ -342,25 +451,41 @@ async function walkAll(reader: DetectReader, dir: string, out: string[]): Promis
   }
 }
 
-async function writeDist(bridge: FsBridge, root: string, outputs: Map<string, Uint8Array>): Promise<void> {
+async function writeDist(bridge: FsBridge, root: string, outputs: Map<string, Uint8Array>): Promise<string | null> {
   const dist = posix.join(root, "dist");
-  await bridge.call("rm", { path: dist, recursive: true, force: true });
-  await bridge.call("mkdir", { path: dist, recursive: true });
+  const tmp = posix.join(root, ".mjolnir-astro-dist");
+  const fail = async (message: string) => {
+    await bridge.call("rm", { path: tmp, recursive: true, force: true });
+    return message;
+  };
+  const removedTmp = await bridge.call("rm", { path: tmp, recursive: true, force: true });
+  if (removedTmp.error) return removedTmp.message ?? removedTmp.error;
+  const made = await bridge.call("mkdir", { path: tmp, recursive: true });
+  if (made.error) return fail(made.message ?? made.error);
   for (const [rel, bytes] of outputs) {
-    const path = posix.join(dist, rel);
-    await bridge.call("mkdir", { path: posix.dirname(path), recursive: true });
+    const path = posix.join(tmp, rel);
+    const dir = await bridge.call("mkdir", { path: posix.dirname(path), recursive: true });
+    if (dir.error) return fail(dir.message ?? dir.error);
     if (bytes.byteLength <= FS_MESSAGE_BYTES) {
-      await bridge.call("write", { path, dataBase64: Buffer.from(bytes).toString("base64") });
+      const wrote = await bridge.call("write", { path, dataBase64: Buffer.from(bytes).toString("base64") });
+      if (wrote.error) return fail(wrote.message ?? wrote.error);
     } else {
-      await bridge.call("write", { path, dataBase64: Buffer.from(bytes.subarray(0, FS_MESSAGE_BYTES)).toString("base64") });
+      const wrote = await bridge.call("write", { path, dataBase64: Buffer.from(bytes.subarray(0, FS_MESSAGE_BYTES)).toString("base64") });
+      if (wrote.error) return fail(wrote.message ?? wrote.error);
       let offset = FS_MESSAGE_BYTES;
       while (offset < bytes.byteLength) {
         const slice = bytes.subarray(offset, offset + FS_MESSAGE_BYTES);
-        await bridge.call("append", { path, dataBase64: Buffer.from(slice).toString("base64") });
+        const appended = await bridge.call("append", { path, dataBase64: Buffer.from(slice).toString("base64") });
+        if (appended.error) return fail(appended.message ?? appended.error);
         offset += slice.byteLength;
       }
     }
   }
+  const removedDist = await bridge.call("rm", { path: dist, recursive: true, force: true });
+  if (removedDist.error) return fail(removedDist.message ?? removedDist.error);
+  const renamed = await bridge.call("rename", { path: tmp, to: dist });
+  if (renamed.error) return fail(renamed.message ?? renamed.error);
+  return null;
 }
 
 function fsPromisesShimSource(): string {

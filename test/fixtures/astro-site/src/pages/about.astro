@@ -1,6 +1,7 @@
 ---
 import { content } from "asgard:content";
 import { RichText, Text } from "@asgrd/site/components";
+import Note from "../components/Note.astro";
 const about = content("pages/about");
 ---
 <html lang="en">
@@ -11,6 +12,7 @@ const about = content("pages/about");
   <body>
     <h1><Text token={about.title} /></h1>
     <RichText token={about.body} />
+    <Note>About this bakery.</Note>
     <p><a href="/">Home</a></p>
   </body>
 </html>

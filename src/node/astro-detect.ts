@@ -1,3 +1,4 @@
+import { isPrivatePagePath } from "./astro-pages.js";
 import { posix } from "./paths.js";
 
 const UNSUPPORTED_COMMANDS = new Set(["dev", "preview", "check", "sync", "add", "docs", "telemetry", "preferences", "info"]);
@@ -15,6 +16,8 @@ const SCRIPT_RE = /<script[\s>]/i;
 const CLIENT_RE = /\bclient:(?:load|idle|visible|media|only)\b/;
 const PREPROCESS_RE = /lang\s*=\s*["'](?:scss|sass|less|stylus|styl|pcss|postcss)["']/i;
 const GET_STATIC_PATHS_RE = /\bgetStaticPaths\b/;
+const CSS_IMPORT_RE = /(?:import|export)\s+(?:[^'"\n]+from\s+)?["'][^"']+\.css["']/;
+const ALLOWED_CONFIG_KEYS = new Set(["integrations"]);
 
 export interface DetectReader {
   stat(path: string): Promise<{ kind: string } | null>;
@@ -81,21 +84,8 @@ export async function projectNeedsAstroFallback(reader: DetectReader, root: stri
 
   const config = await readAstroConfig(reader, root);
   if (!config) return "missing-config";
-  if (/\boutput\s*:\s*['"](?:server|hybrid)['"]/.test(config)) return "non-static-output";
-  if (/\badapter\s*:/.test(config)) return "adapter";
-  if (/\bmarkdown\s*:/.test(config) && /mdx|remark|rehype/.test(config)) return "markdown";
-  if (/integrations\s*:\s*\[([^\]]*)\]/s.test(config)) {
-    const block = /integrations\s*:\s*\[([^\]]*)\]/s.exec(config)?.[1] ?? "";
-    const names = [...block.matchAll(/([A-Za-z_$][\w$]*)\s*\(/g)].map((match) => match[1] ?? "");
-    for (const name of names) {
-      if (name && name !== "asgardSite" && name !== "defineConfig") return `integration:${name}`;
-    }
-    if (!/asgardSite\s*\(/.test(block) && !/asgard-site|@asgrd\/site/.test(config)) return "missing-asgrd-integration";
-  } else if (!/@asgrd\/site/.test(config)) {
-    return "missing-asgrd-integration";
-  }
-  if (/image\s*:\s*\{[^}]*service/.test(config) && !/passthroughImageService|noop/.test(config)) return "image-service";
-  if (/vite\s*:\s*\{[^}]*css/.test(config) || /postcss/.test(config)) return "css-pipeline";
+  const configFallback = unsupportedAstroConfig(config);
+  if (configFallback) return configFallback;
 
   if (await exists(reader, posix.join(root, "tailwind.config.js"))) return "tailwind";
   if (await exists(reader, posix.join(root, "tailwind.config.mjs"))) return "tailwind";
@@ -103,32 +93,37 @@ export async function projectNeedsAstroFallback(reader: DetectReader, root: stri
   if (await exists(reader, posix.join(root, "postcss.config.mjs"))) return "postcss";
   if (await exists(reader, posix.join(root, "postcss.config.cjs"))) return "postcss";
 
-  const pages = await walkFiles(reader, posix.join(root, "src/pages"));
-  if (!pages.some((file) => file.endsWith(".astro"))) return "no-astro-pages";
+  const pagesDir = posix.join(root, "src/pages");
+  const pages = await walkFiles(reader, pagesDir);
+  if (!pages.some((file) => file.endsWith(".astro") && !isPrivatePagePath(file.slice(pagesDir.length + 1)))) {
+    return "no-astro-pages";
+  }
   for (const file of pages) {
+    const rel = file.slice(pagesDir.length + 1);
+    if (isPrivatePagePath(rel)) continue;
     if (file.endsWith(".md") || file.endsWith(".mdx") || file.endsWith(".markdown")) return "markdown-page";
     if (file.includes("[") && file.includes("]")) return "dynamic-route";
-    if (!file.endsWith(".astro") && !file.endsWith(".ts") && !file.endsWith(".js")) continue;
-    if (file.endsWith(".astro") || file.endsWith(".ts") || file.endsWith(".js")) {
+    if (!file.endsWith(".astro")) return "unsupported-page";
+    const text = await readText(reader, file);
+    if (!text) continue;
+    if (SCRIPT_RE.test(text)) return "client-script";
+    if (CLIENT_RE.test(text)) return "client-island";
+    if (PREPROCESS_RE.test(text)) return "css-preprocessor";
+    if (GET_STATIC_PATHS_RE.test(text)) return "getStaticPaths";
+    if (CSS_IMPORT_RE.test(text)) return "css-import";
+  }
+
+  const srcFiles = await walkFiles(reader, posix.join(root, "src"));
+  for (const file of srcFiles) {
+    if (file.endsWith(".astro") || file.endsWith(".ts") || file.endsWith(".js") || file.endsWith(".mjs")) {
       const text = await readText(reader, file);
       if (!text) continue;
       if (file.endsWith(".astro")) {
         if (SCRIPT_RE.test(text)) return "client-script";
         if (CLIENT_RE.test(text)) return "client-island";
         if (PREPROCESS_RE.test(text)) return "css-preprocessor";
-        if (GET_STATIC_PATHS_RE.test(text)) return "getStaticPaths";
       }
-    }
-  }
-
-  const srcFiles = await walkFiles(reader, posix.join(root, "src"));
-  for (const file of srcFiles) {
-    if (file.endsWith(".astro")) {
-      const text = await readText(reader, file);
-      if (!text) continue;
-      if (SCRIPT_RE.test(text)) return "client-script";
-      if (CLIENT_RE.test(text)) return "client-island";
-      if (PREPROCESS_RE.test(text)) return "css-preprocessor";
+      if (CSS_IMPORT_RE.test(text)) return "css-import";
     }
     if (/\.(scss|sass|less|styl)$/.test(file)) return "css-preprocessor";
   }
@@ -178,6 +173,108 @@ async function findFirst(reader: DetectReader, root: string, rels: string[]): Pr
     if (await exists(reader, path)) return path;
   }
   return null;
+}
+
+/** Fall back when the config sets anything besides `integrations: [asgardSite()]`. */
+export function unsupportedAstroConfig(config: string): string | null {
+  if (/\boutput\s*:\s*['"](?:server|hybrid)['"]/.test(config)) return "non-static-output";
+  if (/\badapter\s*:/.test(config)) return "adapter";
+  const object = configObjectLiteral(config);
+  if (!object) return "unreadable-config";
+  const keys = topLevelKeys(object);
+  if (!keys) return "unreadable-config";
+  for (const key of keys) {
+    if (!ALLOWED_CONFIG_KEYS.has(key)) return `config:${key}`;
+  }
+  const integrations = topLevelValue(object, "integrations");
+  if (!integrations || !integrations.startsWith("[")) return "unreadable-integrations";
+  const inner = matchingSlice(integrations, 0, "[", "]");
+  if (inner == null) return "unreadable-integrations";
+  const names = [...inner.matchAll(/([A-Za-z_$][\w$]*)\s*\(/g)].map((match) => match[1] ?? "");
+  if (!names.length) return "missing-asgrd-integration";
+  for (const name of names) {
+    if (name !== "asgardSite") return `integration:${name}`;
+  }
+  return null;
+}
+
+function configObjectLiteral(config: string): string | null {
+  const define = /defineConfig\s*\(/.exec(config);
+  if (define) {
+    const start = config.indexOf("{", define.index);
+    if (start < 0) return null;
+    return matchingSlice(config, start, "{", "}");
+  }
+  const exported = /export\s+default\s*\{/.exec(config);
+  if (!exported) return null;
+  const start = config.indexOf("{", exported.index);
+  return matchingSlice(config, start, "{", "}");
+}
+
+function matchingSlice(source: string, start: number, open: string, close: string): string | null {
+  if (source[start] !== open) return null;
+  let depth = 0;
+  let quote: string | null = null;
+  for (let i = start; i < source.length; i += 1) {
+    const ch = source[i] ?? "";
+    if (quote) {
+      if (ch === "\\") {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === open) depth += 1;
+    else if (ch === close) {
+      depth -= 1;
+      if (depth === 0) return source.slice(start, i + 1);
+    }
+  }
+  return null;
+}
+
+function topLevelKeys(objectLiteral: string): string[] | null {
+  const keys: string[] = [];
+  let depth = 0;
+  let quote: string | null = null;
+  for (let i = 0; i < objectLiteral.length; i += 1) {
+    const ch = objectLiteral[i] ?? "";
+    if (quote) {
+      if (ch === "\\") {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "{" || ch === "[" || ch === "(") depth += 1;
+    else if (ch === "}" || ch === "]" || ch === ")") depth -= 1;
+    else if (depth === 1 && /[A-Za-z_$]/.test(ch)) {
+      const rest = objectLiteral.slice(i);
+      const match = /^([A-Za-z_$][\w$]*)\s*:/.exec(rest);
+      if (match) {
+        keys.push(match[1] ?? "");
+        i += match[0].length - 1;
+      }
+    }
+  }
+  return keys;
+}
+
+function topLevelValue(objectLiteral: string, key: string): string | null {
+  const re = new RegExp(`(?:^|[,{])\\s*${key}\\s*:`);
+  const match = re.exec(objectLiteral);
+  if (!match) return null;
+  return objectLiteral.slice(match.index + match[0].length).trim();
 }
 
 async function readAstroConfig(reader: DetectReader, root: string): Promise<string | null> {

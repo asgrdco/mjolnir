@@ -197,9 +197,10 @@ export default {
         const { rolldown } = await import("@rolldown/workerd");
         const compiled = new Map(Object.entries(input.compiled));
         const images = new Map();
+        const plugin = astroPlugin(input, fs, compiled, images);
         const bundle = await rolldown({
           input: "virtual:page-entry",
-          plugins: [astroPlugin(input, fs, compiled, images)],
+          plugins: [plugin],
           preserveEntrySignatures: "strict",
           transform: {
             define: {
@@ -212,7 +213,7 @@ export default {
               "process.env.NODE_ENV": JSON.stringify("production"),
             },
           },
-          resolve: { conditionNames: ["workerd", "worker", "import", "module", "browser", "default"] },
+          resolve: { conditionNames: ["workerd", "worker", "import", "module", "production", "browser", "default"] },
         });
         try {
           const generated = await bundle.generate({
@@ -225,7 +226,13 @@ export default {
             if (item.type === "chunk") files.push({ fileName: item.fileName, code: item.code, type: "chunk" });
             else files.push({ fileName: item.fileName, sourceBase64: bytesToBase64(item.source instanceof Uint8Array ? item.source : new TextEncoder().encode(String(item.source))), type: "asset" });
           }
-          return { files, images: [...images.entries()] };
+          const emitted = [];
+          for (const [id, info] of images.entries()) {
+            const fileName = info.fileName;
+            if (!fileName) throw new Error("astro: image asset was not emitted for " + id);
+            emitted.push([id, { ...info, fileName }]);
+          }
+          return { files, images: emitted };
         } finally {
           await bundle.close();
         }
@@ -279,15 +286,21 @@ function astroPlugin(input, fs, compiled, images) {
       if (id.endsWith(".astro")) {
         const compiledCode = compiled.get(id);
         if (compiledCode) return { code: compiledCode, moduleType: "js" };
+        throw new Error("uncompiled-astro:" + id);
       }
       const bytes = await fs.readAll(id);
       const text = new TextDecoder().decode(bytes);
       if (id.endsWith(".json")) return { code: "export default " + text + ";\\n", moduleType: "js" };
-      if (id.endsWith(".css")) return { code: "export default undefined;\\n", moduleType: "js" };
+      if (id.endsWith(".css")) throw new Error("css-import:" + id);
       return { code: text, moduleType: id.endsWith(".ts") || id.endsWith(".mts") ? "ts" : "js" };
     },
     resolveFileUrl({ fileName }) {
       return "/" + fileName;
+    },
+    generateBundle() {
+      for (const info of images.values()) {
+        info.fileName = this.getFileName(info.ref);
+      }
     },
   };
 }

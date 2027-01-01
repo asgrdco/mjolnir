@@ -48,6 +48,8 @@ async function complete(root: string): Promise<boolean> {
     await stat(join(root, "node_modules/@rolldown/workerd/dist/rolldown-binding.wasm32-emscripten.wasm"));
     await stat(join(root, "node_modules/lightningcss-wasm/lightningcss_node.wasm"));
     await stat(join(root, "src/pages/index.astro"));
+    await stat(join(root, "src/pages/404.astro"));
+    await stat(join(root, "src/components/Note.astro"));
     return true;
   } catch {
     return false;
