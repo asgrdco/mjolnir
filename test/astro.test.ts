@@ -9,6 +9,8 @@ import {
   setAstroEnabled,
 } from "../src/node/astro-command.js";
 import { astroRootArg, projectNeedsAstroFallback, unsupportedAstroConfig, unsupportedAstroReason } from "../src/node/astro-detect.js";
+import { collectPageCss, emittedImageAssets, fillImageMeta, rewriteHtmlAssetUrl, writeDist } from "../src/node/astro-job.js";
+import type { FsBridge } from "../src/node/promise-fs.js";
 import { hashTransform, imageSize, jpegSize, shorthash } from "../src/node/astro-hash.js";
 import { collectWorkerModules } from "../src/node/astro-modules.js";
 import { discoverPages, normalizedFilename, pageRoute } from "../src/node/astro-pages.js";
@@ -153,6 +155,133 @@ describe("astro project fallback", () => {
         `import asgardSite from "@asgrd/site";\nimport sitemap from "@astrojs/sitemap";\nexport default defineConfig({ integrations: [asgardSite({ pages: ["a"] }), sitemap()] });\n`,
       ),
     ).toBe("integration:sitemap");
+    expect(
+      await projectNeedsAstroFallback(
+        memoryReader({ ...supported, "/site/src/pages/_draft.astro": "<script>alert(1)</script>" }),
+        "/site",
+      ),
+    ).toBeNull();
+    expect(await projectNeedsAstroFallback(memoryReader({ ...supported, "/site/src/pages/legacy.html": "<html></html>" }), "/site")).toBe(
+      "unsupported-page",
+    );
+  });
+});
+
+describe("astro review fixes", () => {
+  it("collects scoped CSS from a child component imported by relative path", async () => {
+    const reader = memoryReader({
+      "/site/src/pages/about.astro": `---\nimport Note from "../components/Note.astro";\n---\n<Note />`,
+      "/site/src/components/Note.astro": `<p class="note"><slot /></p>`,
+    });
+    const css = await collectPageCss(
+      reader,
+      "/site",
+      "/site/src/pages/about.astro",
+      {
+        "/site/src/pages/about.astro": `import Note from "../components/Note.astro";\nexport default Note;`,
+        "/site/src/components/Note.astro": `export default function Note() {}`,
+      },
+      {
+        "/site/src/pages/about.astro": ["body{margin:0}"],
+        "/site/src/components/Note.astro": [".note{color:red}"],
+      },
+      ":root{--x:1}",
+    );
+    expect(css).toContain(".note{color:red}");
+    expect(css).toContain("body{margin:0}");
+    expect(css.indexOf(".note{color:red}")).toBeLessThan(css.indexOf("body{margin:0}"));
+  });
+
+  it("maps hero.jpg and hero-wide.jpg to their own emitted assets", () => {
+    const assets = new Map([
+      ["_astro/hero.aaa.jpg", { fileName: "_astro/hero.aaa.jpg", bytes: new Uint8Array([1]) }],
+      ["_astro/hero-wide.bbb.jpg", { fileName: "_astro/hero-wide.bbb.jpg", bytes: new Uint8Array([2]) }],
+    ]);
+    const mapped = emittedImageAssets(
+      [
+        ["/site/content/hero.jpg", { fileName: "_astro/hero.aaa.jpg" }],
+        ["/site/content/hero-wide.jpg", { fileName: "_astro/hero-wide.bbb.jpg" }],
+      ],
+      assets,
+    );
+    expect(mapped).not.toBeTypeOf("string");
+    if (typeof mapped === "string") return;
+    expect(mapped.get("/site/content/hero.jpg")?.fileName).toBe("_astro/hero.aaa.jpg");
+    expect(mapped.get("/site/content/hero-wide.jpg")?.fileName).toBe("_astro/hero-wide.bbb.jpg");
+    expect(emittedImageAssets([["/site/content/hero.jpg", {}]], assets)).toBe("missing emitted asset for /site/content/hero.jpg");
+  });
+
+  it("does not rewrite HTML when the bundled image URL is missing", () => {
+    const html = "<img src=\"/_astro/hero.aaa.jpg\">";
+    expect(rewriteHtmlAssetUrl(html, "", "/_astro/hero.aaa_hash.jpg")).toBe(html);
+    expect(rewriteHtmlAssetUrl(html, "/_astro/hero.aaa.jpg", "/_astro/hero.aaa_hash.jpg")).toBe(
+      "<img src=\"/_astro/hero.aaa_hash.jpg\">",
+    );
+  });
+
+  it("leaves the previous dist in place when a write fails", async () => {
+    const files = new Map<string, string>([["/site/dist/index.html", "old"]]);
+    const bridge: FsBridge = {
+      async call(op, payload) {
+        const path = String(payload.path ?? "");
+        if (op === "write" && path.includes(".mjolnir-astro-dist")) return { error: "ENOSPC", message: "disk full" };
+        if (op === "rm") {
+          for (const key of [...files.keys()]) if (key === path || key.startsWith(`${path}/`)) files.delete(key);
+          return { ok: true };
+        }
+        if (op === "mkdir") return { ok: true };
+        if (op === "write") {
+          files.set(path, String(payload.dataBase64 ?? ""));
+          return { ok: true };
+        }
+        if (op === "rename") return { ok: true };
+        return { error: "ENOSYS", message: op };
+      },
+    };
+    const error = await writeDist(bridge, "/site", new Map([["index.html", new TextEncoder().encode("new")]]));
+    expect(error).toMatch(/disk full/);
+    expect(files.get("/site/dist/index.html")).toBe("old");
+  });
+
+  it("falls back when an image header cannot be read", async () => {
+    const reader = memoryReader({
+      "/site/src/logo.png": "not-a-png",
+    });
+    const meta: Record<string, { width: number; height: number; format: string }> = {};
+    expect(await fillImageMeta(reader, "/site", meta)).toBe("image-size");
+  });
+
+  it("resolves production exports ahead of development and browser", async () => {
+    const reader = memoryReader({
+      "/site/node_modules/pkg/package.json": JSON.stringify({
+        name: "pkg",
+        exports: {
+          ".": {
+            development: "./dev.js",
+            browser: "./browser.js",
+            production: "./prod.js",
+            default: "./default.js",
+          },
+        },
+      }),
+      "/site/node_modules/pkg/dev.js": "export default 'dev'",
+      "/site/node_modules/pkg/browser.js": "export default 'browser'",
+      "/site/node_modules/pkg/prod.js": "export default 'prod'",
+      "/site/node_modules/pkg/default.js": "export default 'default'",
+    });
+    expect(await resolveAstroSpecifier(reader, "/site/src/pages/index.astro", "pkg", "/site")).toBe("/site/node_modules/pkg/prod.js");
+  });
+
+  it("reuses the same Rolldown wasm buffer instead of copying it", async () => {
+    const wasm = new Uint8Array([0, 97, 115, 109]).buffer;
+    const graph = await collectWorkerModules(memoryReader({}), {
+      root: "/site",
+      entryName: "bundle.js",
+      entrySource: `import wasmModule from "@rolldown/workerd/rolldown.wasm";\nexport default wasmModule;\n`,
+      wasm: { "@rolldown/workerd/rolldown.wasm": wasm },
+    });
+    const mod = graph.modules["@rolldown/workerd/rolldown.wasm"];
+    expect(mod && "wasm" in mod ? mod.wasm : null).toBe(wasm);
   });
 });
 
@@ -201,6 +330,13 @@ describe("astro image helpers", () => {
       0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x01, 0x90, 0x02, 0x58, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
     ]);
     expect(jpegSize(jpeg)).toEqual({ width: 600, height: 400 });
+  });
+
+  it("reads GIF and SVG dimensions", () => {
+    const gif = Uint8Array.from([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x20, 0x00, 0x10, 0x00]);
+    expect(imageSize(gif, "anim.gif")).toEqual({ width: 32, height: 16 });
+    const svg = new TextEncoder().encode(`<svg width="40" height="20" viewBox="0 0 40 20"></svg>`);
+    expect(imageSize(svg, "icon.svg")).toEqual({ width: 40, height: 20 });
   });
 
   it("reads PNG dimensions", () => {

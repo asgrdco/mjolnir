@@ -115,6 +115,7 @@ export async function projectNeedsAstroFallback(reader: DetectReader, root: stri
 
   const srcFiles = await walkFiles(reader, posix.join(root, "src"));
   for (const file of srcFiles) {
+    if (file.startsWith(`${pagesDir}/`) && isPrivatePagePath(file.slice(pagesDir.length + 1))) continue;
     if (file.endsWith(".astro") || file.endsWith(".ts") || file.endsWith(".js") || file.endsWith(".mjs")) {
       const text = await readText(reader, file);
       if (!text) continue;

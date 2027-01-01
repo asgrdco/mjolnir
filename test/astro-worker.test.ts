@@ -112,6 +112,13 @@ describe("astro worker build", () => {
       expect(result.fallback, result.stderr).toBeUndefined();
       expect(result.exitCode, result.stderr).toBe(0);
       const worker = await readDist(root);
+      expect(Object.keys(native)).toContain("404.html");
+      expect(Object.keys(native)).not.toContain("404/index.html");
+      expect(Object.keys(native).some((name) => name.includes("_draft"))).toBe(false);
+      const about = Buffer.from(native["about/index.html"] ?? "", "base64").toString("utf8");
+      const missing = Buffer.from(native["404.html"] ?? "", "base64").toString("utf8");
+      expect(about).toMatch(/\.note\[data-astro-cid-/);
+      expect(missing).toMatch(/\.badge\[data-astro-cid-/);
       expect(Object.keys(worker).sort()).toEqual(Object.keys(native).sort());
       for (const name of Object.keys(native)) {
         expect(worker[name], name).toBe(native[name]);

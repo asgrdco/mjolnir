@@ -50,6 +50,7 @@ async function complete(root: string): Promise<boolean> {
     await stat(join(root, "src/pages/index.astro"));
     await stat(join(root, "src/pages/404.astro"));
     await stat(join(root, "src/components/Note.astro"));
+    await stat(join(root, "components/Badge.astro"));
     return true;
   } catch {
     return false;

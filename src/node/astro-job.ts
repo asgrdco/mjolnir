@@ -140,17 +140,15 @@ export async function runAstroJob(
       }
     }
     let code = chunk.code;
-    const emittedByPath = new Map<string, { fileName: string; bytes: Uint8Array }>();
+    const mapped = emittedImageAssets(bundled.images ?? [], assets);
+    if (typeof mapped === "string") {
+      return { stdout: "", stderr: `astro: ${mapped}\n`, exitCode: 1 };
+    }
+    const emittedByPath = mapped;
     for (const [fsPath, info] of bundled.images ?? []) {
-      const fileName = info.fileName;
-      const emitted = fileName ? assets.get(fileName) : undefined;
-      if (!fileName || !emitted) {
-        return { stdout: "", stderr: `astro: missing emitted asset for ${fsPath}\n`, exitCode: 1 };
-      }
-      const url = `/${fileName.replace(/^\//, "")}`;
-      code = code.replaceAll(`__ASTRO_ASSET_${fsPath}__`, url);
-      emittedByPath.set(fsPath, emitted);
-      emittedByPath.set(url, emitted);
+      const emitted = emittedByPath.get(fsPath);
+      if (!emitted) continue;
+      code = code.replaceAll(`__ASTRO_ASSET_${fsPath}__`, `/${emitted.fileName.replace(/^\//, "")}`);
     }
 
     const usedCss = await collectPageCss(reader, input.root, page.file, compiledMap, cssByFile, content.css ?? "");
@@ -200,7 +198,7 @@ export async function runAstroJob(
       }
       const currentUrl = `/${bundlerFile.fileName.replace(/^\//, "")}`;
       const finalPath = image.finalPath || propsToFilename(currentUrl, transformHash);
-      if (currentUrl) html = html.replaceAll(currentUrl, finalPath);
+      html = rewriteHtmlAssetUrl(html, currentUrl, finalPath);
       outputs.set(finalPath.replace(/^\//, ""), bytes);
     }
 
@@ -248,7 +246,30 @@ function rewriteContentModule(source: string, root: string): string {
   });
 }
 
-async function collectPageCss(
+/** Replace a bundled asset URL. An empty search string would rewrite every character. */
+export function rewriteHtmlAssetUrl(html: string, currentUrl: string, finalPath: string): string {
+  if (!currentUrl) return html;
+  return html.replaceAll(currentUrl, finalPath);
+}
+
+/** Map each source image to the asset Rolldown emitted for that `emitFile` reference. */
+export function emittedImageAssets(
+  images: Array<[string, { fileName?: string }]>,
+  assets: Map<string, { fileName: string; bytes: Uint8Array }>,
+): Map<string, { fileName: string; bytes: Uint8Array }> | string {
+  const emittedByPath = new Map<string, { fileName: string; bytes: Uint8Array }>();
+  for (const [fsPath, info] of images) {
+    const fileName = info.fileName;
+    const emitted = fileName ? assets.get(fileName) : undefined;
+    if (!fileName || !emitted) return `missing emitted asset for ${fsPath}`;
+    const url = `/${fileName.replace(/^\//, "")}`;
+    emittedByPath.set(fsPath, emitted);
+    emittedByPath.set(url, emitted);
+  }
+  return emittedByPath;
+}
+
+export async function collectPageCss(
   reader: DetectReader,
   root: string,
   pageFile: string,
@@ -422,7 +443,7 @@ async function walkAstro(reader: DetectReader, dir: string, out: Array<{ path: s
   }
 }
 
-async function fillImageMeta(
+export async function fillImageMeta(
   reader: DetectReader,
   root: string,
   out: Record<string, { width: number; height: number; format: string }>,
@@ -451,7 +472,7 @@ async function walkAll(reader: DetectReader, dir: string, out: string[]): Promis
   }
 }
 
-async function writeDist(bridge: FsBridge, root: string, outputs: Map<string, Uint8Array>): Promise<string | null> {
+export async function writeDist(bridge: FsBridge, root: string, outputs: Map<string, Uint8Array>): Promise<string | null> {
   const dist = posix.join(root, "dist");
   const tmp = posix.join(root, ".mjolnir-astro-dist");
   const fail = async (message: string) => {
