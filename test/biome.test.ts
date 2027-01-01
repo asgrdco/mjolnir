@@ -283,6 +283,28 @@ describe("changed-file glob detection", () => {
     expect(detected.changed).toEqual(["/workspace/src/a.ts"]);
   }, 30000);
 
+  it("does not reuse a cursor recorded for a different glob set", async () => {
+    const { bridge: live } = await workspaceWithBiome({
+      "/workspace/src/a.ts": "export const a = 1;\n",
+      "/workspace/src/a.js": "export const a = 1;\n",
+    });
+    const vfs = memoryVfs();
+    vfs.writeFile("/workspace/src/a.ts");
+    vfs.writeFile("/workspace/src/a.js");
+    await writeBiomeRev(vfs.store, 0);
+    vfs.writeFile("/workspace/src/a.ts");
+    vfs.writeFile("/workspace/src/a.js");
+    await writeBiomeRev(vfs.store, vfs.rev(), { cwd: "/workspace", globs: ["**/*.ts"] });
+    const js = await detectChangedBiomeFiles(live, {
+      cwd: "/workspace",
+      globs: ["**/*.js"],
+      vfs: vfs.db,
+      revStore: vfs.store,
+    });
+    expect(js.changed).toEqual(["/workspace/src/a.js"]);
+    expect(js.changed).not.toContain("/workspace/src/a.ts");
+  }, 30000);
+
   it("does not advance another cwd's cursor", async () => {
     const { bridge: live } = await workspaceWithBiome({
       "/workspace/pkg-a/x.ts": "export const x = 1;\n",
@@ -362,6 +384,31 @@ describe("Biome 2.6.12 on the worker fs", () => {
     expect(second.result.stderr).toContain("noDebugger");
   }, 30000);
 
+  it("advances the scoped cursor after a successful path-less run", async () => {
+    const vfs = memoryVfs();
+    vfs.writeFile("/workspace/biome.json");
+    vfs.writeFile("/workspace/src/a.ts");
+    await writeBiomeRev(vfs.store, 0);
+    const extra = {
+      "/workspace/biome.json": `${JSON.stringify(
+        {
+          formatter: { enabled: true },
+          linter: { enabled: true, rules: { preset: "recommended" } },
+        },
+        null,
+        2,
+      )}\n`,
+      "/workspace/src/a.ts": "export const a = 1;\n",
+    };
+    const first = await runProject(["lint"], extra, { changedOnly: true, vfs: vfs.db, revStore: vfs.store });
+    expect(first.result.exitCode, first.result.stderr + first.result.stdout).toBe(0);
+    expect(await vfs.store.get(biomeRevScopeKey({ cwd: "/workspace", globs: DEFAULT_BIOME_GLOBS }))).toBe(vfs.rev());
+    const second = await runProject(["lint"], extra, { changedOnly: true, vfs: vfs.db, revStore: vfs.store });
+    expect(second.result.exitCode, second.result.stderr + second.result.stdout).toBe(0);
+    expect(second.result.loadedPaths).not.toContain("/workspace/src/a.ts");
+    expect(second.result.stdout).toContain("Checked 0 files");
+  }, 30000);
+
   it("merges relative extends before formatting", async () => {
     const { fs, result } = await runProject(["format", "--write", "src/index.ts"], {
       "/workspace/biome.json": JSON.stringify({ extends: ["./base.json"] }),
@@ -417,6 +464,35 @@ describe("Biome 2.6.12 on the worker fs", () => {
     expect(await fs.readFile("/workspace/dist/bundle.js")).toBe("function f() {\nreturn 1\n}\n");
   }, 30000);
 
+  it("does not rewrite protected package-lock.json", async () => {
+    const lock = '{\n  "name": "app"\n}\n';
+    const { fs, result } = await runProject(["check", "--write", "."], {
+      "/workspace/biome.json": JSON.stringify({
+        formatter: { enabled: true, indentStyle: "space", indentWidth: 2 },
+      }),
+      "/workspace/package-lock.json": lock,
+      "/workspace/src/index.ts": "export const value = 1;\n",
+    });
+    expect(result.exitCode, result.stderr + result.stdout).toBe(0);
+    expect(await fs.readFile("/workspace/package-lock.json")).toBe(lock);
+  }, 30000);
+
+  it("does not rewrite a file ignored by .gitignore", async () => {
+    const ignored = "function f() {\nreturn 1\n}\n";
+    const { fs, result } = await runProject(["check", "--write", "."], {
+      "/workspace/biome.json": JSON.stringify({
+        vcs: { enabled: true, clientKind: "git", useIgnoreFile: true },
+        formatter: { enabled: true, indentStyle: "space", indentWidth: 2 },
+      }),
+      "/workspace/.gitignore": "dist\n",
+      "/workspace/src/index.ts": "function f() {\nreturn 1\n}\n",
+      "/workspace/dist/bundle.js": ignored,
+    });
+    expect(result.exitCode, result.stderr + result.stdout).toBe(0);
+    expect(await fs.readFile("/workspace/src/index.ts")).toBe("function f() {\n  return 1;\n}\n");
+    expect(await fs.readFile("/workspace/dist/bundle.js")).toBe(ignored);
+  }, 30000);
+
   it("falls back when the snapshot is over the worker byte cap", async () => {
     const big = `${"x".repeat(BIOME_SNAPSHOT_BYTES)}\n`;
     const { result } = await runProject(["check", "src/big.ts"], {
@@ -447,6 +523,34 @@ describe("biome fallback and entry points", () => {
     expect(calls[0]).toMatch(/^container:/);
     expect(result.stdout).toBe("container\n");
   });
+
+  it("falls back to the container when the host reports an oversized snapshot", async () => {
+    const { fs } = await workspaceWithBiome({
+      "/workspace/src/index.ts": "export const value = 1;\n",
+    });
+    const calls: string[] = [];
+    const binding: MjolnirNodeBinding = {
+      ...baseBinding(calls),
+      runBiome: async () => ({
+        stdout: "",
+        stderr: "biome: snapshot is too big\n",
+        exitCode: 1,
+        fallback: "biome: snapshot is too big",
+      }),
+    };
+    const result = await biomeCommand(
+      ["check"],
+      { fs, cwd: "/workspace", env: {} },
+      {
+        env: { PACKAGES: memoryBucket(), MJOLNIR: binding },
+        registry: "https://registry.npmjs.org",
+        runnerSource: "",
+        workerCommands: new Set<string>(),
+      },
+    );
+    expect(calls[0]).toMatch(/^container:/);
+    expect(result.stdout).toBe("container\n");
+  }, 30000);
 
   it("falls back for --watch without starting Biome", async () => {
     const { fs } = await workspaceWithBiome();
