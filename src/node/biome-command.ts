@@ -91,6 +91,7 @@ export async function biomeCommand(
       changedOnly: options.changedOnly,
       bridge,
     });
+    if (result.fallback) return fallback();
     return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
   } catch (error) {
     return {

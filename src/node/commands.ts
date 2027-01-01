@@ -57,7 +57,7 @@ export interface MjolnirNodeBinding {
     globs: readonly string[];
     changedOnly: boolean;
     bridge?: unknown;
-  }): Promise<{ stdout: string; stderr: string; exitCode: number }>;
+  }): Promise<{ stdout: string; stderr: string; exitCode: number; fallback?: boolean | string }>;
   runGh?(request: {
     args: string[];
     cwd: string;

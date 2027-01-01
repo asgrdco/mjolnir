@@ -33,3 +33,10 @@ export const MANIFEST_FILENAME = ".mjolnir/node-mount.json";
 
 /** Largest `fs/promises` payload one worker message carries. */
 export const FS_MESSAGE_BYTES = 1024 * 1024;
+
+/**
+ * Cap on source bytes loaded into the Biome wasm snapshot. The module
+ * already holds about 75 MiB of the isolate's 128 MiB, and the snapshot is
+ * copied through base64 JSON and wasm memory. Larger runs go to the container.
+ */
+export const BIOME_SNAPSHOT_BYTES = 8 * 1024 * 1024;

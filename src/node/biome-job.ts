@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer";
 
 import type { BiomeRevStore, VfsQuery } from "./biome-changed.js";
-import { encodeSnapshotFiles, preloadBiomeSnapshot, recordBiomeRev } from "./biome-preload.js";
+import { BiomePreloadError, encodeSnapshotFiles, preloadBiomeSnapshot, recordBiomeRev } from "./biome-preload.js";
 import { parseBiomeArgs } from "./biome-cli.js";
 import { FS_MESSAGE_BYTES } from "./limits.js";
 import { posix } from "./paths.js";
@@ -29,6 +29,8 @@ export interface BiomeJobResult {
   loadedPaths: string[];
   memoryBytes: number;
   wasmBytes: number;
+  /** When set, the shell should run Biome on the container instead. */
+  fallback?: string;
 }
 
 export interface BiomeWorkerPayload {
@@ -138,14 +140,37 @@ export async function runBiomeJob(
     };
   }
 
-  const snapshot = await preloadBiomeSnapshot(bridge, {
-    cwd: input.cwd,
-    args: input.args,
-    globs: input.globs,
-    changedOnly: input.changedOnly,
-    vfs: input.vfs,
-    revStore: input.revStore,
-  });
+  let snapshot;
+  try {
+    snapshot = await preloadBiomeSnapshot(bridge, {
+      cwd: input.cwd,
+      args: input.args,
+      globs: input.globs,
+      changedOnly: input.changedOnly,
+      vfs: input.vfs,
+      revStore: input.revStore,
+    });
+  } catch (error) {
+    if (error instanceof BiomePreloadError && error.fallback) {
+      return {
+        stdout: "",
+        stderr: `${error.message}\n`,
+        exitCode: 1,
+        loadedPaths: [],
+        memoryBytes: 0,
+        wasmBytes: wasm.byteLength,
+        fallback: error.message,
+      };
+    }
+    return {
+      stdout: "",
+      stderr: `${error instanceof Error ? error.message : error}\n`,
+      exitCode: 1,
+      loadedPaths: [],
+      memoryBytes: 0,
+      wasmBytes: wasm.byteLength,
+    };
+  }
   const result = await runWorker({
     command: parsed.command,
     write: parsed.write,
@@ -160,13 +185,14 @@ export async function runBiomeJob(
     wasm: copyArrayBuffer(wasm),
   });
   const flushed = await flushWrites(bridge, result.writes);
-  if (parsed.paths.length === 0 && snapshot.nextRev != null && input.revStore) {
-    await recordBiomeRev(input.revStore, snapshot.nextRev);
+  const exitCode = flushed.error ? result.exitCode || 1 : result.exitCode;
+  if (parsed.paths.length === 0 && snapshot.nextRev != null && input.revStore && exitCode === 0) {
+    await recordBiomeRev(input.revStore, snapshot.nextRev, { cwd: input.cwd, globs: input.globs });
   }
   return {
     stdout: result.stdout,
     stderr: flushed.error ? `${result.stderr}${flushed.error}\n` : result.stderr,
-    exitCode: flushed.error ? result.exitCode || 1 : result.exitCode,
+    exitCode,
     loadedPaths: snapshot.loadedPaths,
     memoryBytes: result.memoryBytes,
     wasmBytes: wasm.byteLength,

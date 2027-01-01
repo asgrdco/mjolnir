@@ -28,6 +28,19 @@ export interface BiomeWorkspace {
     content: { type: "fromClient"; content: string; version: number };
   }): { diagnostics?: BiomeDiagnostic[] };
   formatFile(params: { projectKey: number; path: string }): { code: string };
+  changeFile(params: { projectKey: number; path: string; content: string; version: number }): unknown;
+  isPathIgnored(params: {
+    projectKey: number;
+    path: string;
+    features: string[];
+    ignoreKind: "path" | "ancestors";
+  }): boolean;
+  fileFeatures(params: {
+    projectKey: number;
+    path: string;
+    features: string[];
+    ignoreKind: "path" | "ancestors";
+  }): { featuresSupported: Record<string, string> };
   pullDiagnostics(params: {
     projectKey: number;
     path: string;
@@ -144,59 +157,81 @@ export function runBiomeCommand(api: BiomeWasmApi, input: BiomeRunInput, memoryB
   let warnings = 0;
   let changed = 0;
 
+  const processed: string[] = [];
   for (const path of input.targets) {
     const file = input.files.find((item) => item.path === path);
     if (!file) continue;
-    workspace.openFile({
-      projectKey: opened.projectKey,
-      path,
-      content: { type: "fromClient", content: file.content, version: 0 },
-    });
-
-    if (input.command === "format") {
-      const formatted = workspace.formatFile({ projectKey: opened.projectKey, path });
-      if (formatted.code !== file.content) {
-        changed += 1;
-        if (input.write) writes.push({ path, content: formatted.code });
-        else stderr.push(`${path} format ━━━━━━━━━━\n  × File content differs from formatting output.\n`);
-      }
-      continue;
-    }
-
-    const lint = input.command === "lint" || input.command === "check" || input.command === "ci";
-    const format = input.command === "check" || input.command === "ci" || (input.command === "lint" && input.write);
-    if (input.write && (input.command === "lint" || input.command === "check")) {
-      const fixed = workspace.fixFile({
+    if (!fileIsActive(workspace, opened.projectKey, path, input.command)) continue;
+    processed.push(path);
+    try {
+      workspace.openFile({
         projectKey: opened.projectKey,
         path,
-        fixFileMode: input.unsafe ? "safeAndUnsafeFixes" : "safeFixes",
-        shouldFormat: input.command === "check",
-        ruleCategories: ["syntax", "lint"],
+        content: { type: "fromClient", content: file.content, version: 0 },
       });
-      if (fixed.code !== file.content) writes.push({ path, content: fixed.code });
-    } else if (format && input.command !== "lint") {
-      const formatted = workspace.formatFile({ projectKey: opened.projectKey, path });
-      if (formatted.code !== file.content) {
-        changed += 1;
-        stderr.push(`${path} format ━━━━━━━━━━\n  × File content differs from formatting output.\n`);
-      }
-    }
 
-    if (lint) {
-      const pulled = workspace.pullDiagnostics({
-        projectKey: opened.projectKey,
-        path,
-        categories: ["syntax", "lint"],
-      });
-      errors += pulled.errors;
-      warnings += pulled.warnings;
-      for (const diagnostic of pulled.diagnostics) {
-        stderr.push(formatDiagnostic(path, diagnostic, file.content));
+      if (input.command === "format") {
+        const formatted = workspace.formatFile({ projectKey: opened.projectKey, path });
+        if (formatted.code !== file.content) {
+          changed += 1;
+          if (input.write) writes.push({ path, content: formatted.code });
+          else stderr.push(`${path} format ━━━━━━━━━━\n  × File content differs from formatting output.\n`);
+        }
+        continue;
+      }
+
+      const lint = input.command === "lint" || input.command === "check" || input.command === "ci";
+      const format = input.command === "check" || input.command === "ci" || (input.command === "lint" && input.write);
+      let source = file.content;
+      if (input.write && (input.command === "lint" || input.command === "check")) {
+        const fixed = workspace.fixFile({
+          projectKey: opened.projectKey,
+          path,
+          fixFileMode: input.unsafe ? "safeAndUnsafeFixes" : "safeFixes",
+          shouldFormat: input.command === "check",
+          ruleCategories: ["syntax", "lint"],
+        });
+        if (fixed.code !== file.content) {
+          writes.push({ path, content: fixed.code });
+          workspace.changeFile({ projectKey: opened.projectKey, path, content: fixed.code, version: 1 });
+          source = fixed.code;
+        }
+      } else if (format && input.command !== "lint") {
+        const formatted = workspace.formatFile({ projectKey: opened.projectKey, path });
+        if (formatted.code !== file.content) {
+          changed += 1;
+          stderr.push(`${path} format ━━━━━━━━━━\n  × File content differs from formatting output.\n`);
+        }
+      }
+
+      if (lint) {
+        const pulled = workspace.pullDiagnostics({
+          projectKey: opened.projectKey,
+          path,
+          categories: ["syntax", "lint"],
+        });
+        errors += pulled.errors;
+        warnings += pulled.warnings;
+        for (const diagnostic of pulled.diagnostics) {
+          stderr.push(formatDiagnostic(path, diagnostic, source));
+        }
+      }
+    } catch (error) {
+      errors += 1;
+      const pulled = safeDiagnostics(workspace, opened.projectKey, path);
+      if (pulled) {
+        errors += Math.max(0, pulled.errors - 1);
+        warnings += pulled.warnings;
+        for (const diagnostic of pulled.diagnostics) {
+          stderr.push(formatDiagnostic(path, diagnostic, file.content));
+        }
+      } else {
+        stderr.push(`${path}: ${error instanceof Error ? error.message : error}\n`);
       }
     }
   }
 
-  const checked = input.targets.length;
+  const checked = processed.length;
   stdout.push(`Checked ${checked} file${checked === 1 ? "" : "s"}`);
   if (changed) stdout.push(`; ${changed} needed formatting`);
   if (errors) stdout.push(`; ${errors} error${errors === 1 ? "" : "s"}`);
@@ -209,6 +244,34 @@ export function runBiomeCommand(api: BiomeWasmApi, input: BiomeRunInput, memoryB
   if ((input.command === "check" || input.command === "ci") && changed) exitCode = 1;
 
   return { stdout: stdout.join(""), stderr: stderr.join(""), exitCode, writes, memoryBytes };
+}
+
+function fileIsActive(
+  workspace: BiomeWorkspace,
+  projectKey: number,
+  path: string,
+  command: BiomeRunInput["command"],
+): boolean {
+  const features = command === "format" ? ["format"] : command === "lint" ? ["lint"] : ["format", "lint"];
+  try {
+    if (workspace.isPathIgnored({ projectKey, path, features: [], ignoreKind: "ancestors" })) return false;
+    const support = workspace.fileFeatures({ projectKey, path, features, ignoreKind: "ancestors" }).featuresSupported;
+    return features.some((feature) => support[feature] === "supported");
+  } catch {
+    return true;
+  }
+}
+
+function safeDiagnostics(
+  workspace: BiomeWorkspace,
+  projectKey: number,
+  path: string,
+): { diagnostics: BiomeDiagnostic[]; errors: number; warnings: number } | null {
+  try {
+    return workspace.pullDiagnostics({ projectKey, path, categories: ["syntax", "lint"] });
+  } catch {
+    return null;
+  }
 }
 
 function formatDiagnostic(path: string, diagnostic: BiomeDiagnostic, source: string): string {

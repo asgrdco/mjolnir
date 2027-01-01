@@ -288,6 +288,19 @@ describe("sync fs preflight", () => {
   });
 });
 
+describe("live fs range cache", () => {
+  it("rereads a file after an outside write changes its size or mtime", async () => {
+    const fs = new InMemoryFs({ "/workspace/big.log": "a".repeat(FS_MESSAGE_BYTES + 8) });
+    const live = createLiveFs({ fs, bucket: memoryBucket(), manifest: { version: 1, roots: [] } });
+    const first = await live.call("read", { path: "/workspace/big.log", offset: 0, length: 4 });
+    expect(Buffer.from(first.dataBase64 ?? "", "base64").toString()).toBe("aaaa");
+    await fs.writeFile("/workspace/big.log", "b".repeat(FS_MESSAGE_BYTES + 16));
+    const second = await live.call("read", { path: "/workspace/big.log", offset: 0, length: 4 });
+    expect(Buffer.from(second.dataBase64 ?? "", "base64").toString()).toBe("bbbb");
+    expect(second.size).toBe(FS_MESSAGE_BYTES + 16);
+  });
+});
+
 describe("cli handler seam", () => {
   it("lets a registered handler answer before the generic graph walk", async () => {
     resetWorkerCliHandlers();

@@ -198,7 +198,7 @@ export class MjolnirRouter extends RpcTarget {
     globs: readonly string[];
     changedOnly: boolean;
     bridge?: unknown;
-  }): Promise<RunResult> {
+  }): Promise<RunResult & { fallback?: string }> {
     const token = crypto.randomUUID();
     const bridge = request.bridge as NodeBridge | undefined;
     if (!bridge) {
@@ -229,7 +229,12 @@ export class MjolnirRouter extends RpcTarget {
         },
         (payload) => this.runBiomeWorker(token, payload),
       );
-      return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
+      return {
+        stdout: result.stdout,
+        stderr: result.stderr,
+        exitCode: result.exitCode,
+        ...(result.fallback ? { fallback: result.fallback } : {}),
+      };
     } catch (error) {
       return {
         exitCode: 1,
@@ -277,6 +282,15 @@ export class MjolnirRouter extends RpcTarget {
         }),
       );
       const text = await response.text();
+      if (!response.ok) {
+        try {
+          const parsed = JSON.parse(text) as BiomeRunResult;
+          if (parsed && typeof parsed.exitCode === "number") return parsed;
+        } catch {
+          // Fall through to a readable worker error.
+        }
+        throw new Error(text.trim() || `worker returned ${response.status}`);
+      }
       return JSON.parse(text) as BiomeRunResult;
     } finally {
       worker?.[Symbol.dispose]?.();

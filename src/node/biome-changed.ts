@@ -36,6 +36,15 @@ export interface ChangedDetectResult {
  * If files already exist and there is no cursor, leave the cursor unset so
  * the first path-less run can fall back to a full matching-file scan.
  */
+export interface BiomeRevScope {
+  cwd: string;
+  globs: readonly string[];
+}
+
+export function biomeRevScopeKey(scope: BiomeRevScope): string {
+  return `${BIOME_REV_KEY}:${normalizeAbs(scope.cwd)}:${scope.globs.join(",")}`;
+}
+
 export async function seedBiomeCursor(vfs: VfsQuery, store: BiomeRevStore): Promise<number | null> {
   const existing = await readBiomeRev(store);
   if (existing != null) return existing;
@@ -59,7 +68,9 @@ export async function detectChangedBiomeFiles(
   options: ChangedDetectOptions,
 ): Promise<ChangedDetectResult> {
   const nextRev = options.vfs ? readCurrentRev(options.vfs) : null;
-  const lastRev = options.revStore ? await readBiomeRev(options.revStore) : null;
+  const lastRev = options.revStore
+    ? await readBiomeRev(options.revStore, { cwd: options.cwd, globs: options.globs })
+    : null;
   if (!options.vfs || lastRev == null || nextRev == null) {
     return { changed: await listMatchingFiles(bridge, options.cwd, options.globs), nextRev };
   }
@@ -69,12 +80,19 @@ export async function detectChangedBiomeFiles(
   };
 }
 
-export async function writeBiomeRev(store: BiomeRevStore, rev: number): Promise<void> {
-  await store.put(BIOME_REV_KEY, rev);
+export async function writeBiomeRev(store: BiomeRevStore, rev: number, scope?: BiomeRevScope): Promise<void> {
+  await store.put(scope ? biomeRevScopeKey(scope) : BIOME_REV_KEY, rev);
 }
 
-export async function readBiomeRev(store: BiomeRevStore): Promise<number | null> {
-  const raw = await store.get(BIOME_REV_KEY);
+export async function readBiomeRev(store: BiomeRevStore, scope?: BiomeRevScope): Promise<number | null> {
+  if (scope) {
+    const scoped = parseRev(await store.get(biomeRevScopeKey(scope)));
+    if (scoped != null) return scoped;
+  }
+  return parseRev(await store.get(BIOME_REV_KEY));
+}
+
+function parseRev(raw: unknown): number | null {
   if (typeof raw === "number" && Number.isFinite(raw)) return raw;
   if (typeof raw === "string" && raw.trim() !== "") {
     const parsed = Number(raw);
@@ -140,16 +158,42 @@ function changedPathsSince(
   // Deletes and rename sources live in vfs_changes. Drop any path that no
   // longer exists so a stale dirent cannot keep a removed file in the set.
   try {
-    const deleted = db.all<{ path: string }>(
-      "SELECT path FROM vfs_changes WHERE rev > ? AND rev <= ? AND op = 'delete'",
+    const deleted = db.all<{ path: string; rev: number }>(
+      "SELECT path, rev FROM vfs_changes WHERE rev > ? AND rev <= ? AND op = 'delete'",
       lastRev,
       nextRev,
     );
-    for (const row of deleted) found.delete(normalizeAbs(row.path));
+    for (const row of deleted) {
+      const path = normalizeAbs(row.path);
+      // A delete followed by a recreate at the same path leaves a live inode
+      // whose rev is newer than the delete. Keep that path in the changed set.
+      if (liveFileRev(db, path) == null) found.delete(path);
+    }
   } catch {
     // Older stores may not have vfs_changes yet. Live inode paths still stand.
   }
   return [...found].sort();
+}
+
+function liveFileRev(db: VfsQuery, path: string): number | null {
+  const parts = path.split("/").filter(Boolean);
+  let inode = 1;
+  try {
+    for (const part of parts) {
+      const row = db.one<{ child_inode: number }>(
+        "SELECT child_inode FROM vfs_dirents WHERE parent_inode = ? AND name = ?",
+        inode,
+        part,
+      );
+      if (!row) return null;
+      inode = row.child_inode;
+    }
+    const node = db.one<{ type: string; rev: number }>("SELECT type, rev FROM vfs_nodes WHERE inode = ?", inode);
+    if (!node || node.type !== "file") return null;
+    return node.rev;
+  } catch {
+    return null;
+  }
 }
 
 function pathsForInode(db: VfsQuery, inode: number): string[] {

@@ -1,7 +1,15 @@
 import { describe, expect, it } from "vitest";
 
 import { resetWorkerCliHandlers } from "../src/node/cli-handlers.js";
-import { BIOME_REV_KEY, detectChangedBiomeFiles, seedBiomeCursor, writeBiomeRev } from "../src/node/biome-changed.js";
+import {
+  BIOME_REV_KEY,
+  biomeRevScopeKey,
+  detectChangedBiomeFiles,
+  seedBiomeCursor,
+  writeBiomeRev,
+} from "../src/node/biome-changed.js";
+import { BIOME_SNAPSHOT_BYTES } from "../src/node/limits.js";
+import { createLiveFs } from "../src/node/live-fs.js";
 import { memoryVfs } from "./biome-vfs.js";
 import { parseBiomeArgs, unsupportedBiomeReason } from "../src/node/biome-cli.js";
 import { biomeCommand, ensureBiomeHandler, findWasmBundler, resetBiomeHandlerForTests } from "../src/node/biome-command.js";
@@ -19,7 +27,13 @@ const WASM = "/workspace/node_modules/@biomejs/wasm-bundler/biome_wasm_bg.wasm";
 async function runProject(
   args: string[],
   extra: Record<string, string> = {},
-  options: { changedOnly?: boolean; globs?: string[] } = {},
+  options: {
+    changedOnly?: boolean;
+    globs?: string[];
+    cwd?: string;
+    vfs?: import("../src/node/biome-changed.js").VfsQuery;
+    revStore?: import("../src/node/biome-changed.js").BiomeRevStore;
+  } = {},
 ) {
   const { fs, bridge, install } = await workspaceWithBiome(extra);
   const { api, memoryBytes } = await instantiateBiome(install);
@@ -31,9 +45,11 @@ async function runProject(
       gluePath: "/workspace/node_modules/@biomejs/wasm-bundler/biome_wasm_bg.js",
       version: "2.6.12",
       args,
-      cwd: "/workspace",
+      cwd: options.cwd ?? "/workspace",
       globs: options.globs ?? [...DEFAULT_BIOME_GLOBS],
       changedOnly: options.changedOnly ?? false,
+      vfs: options.vfs,
+      revStore: options.revStore,
     },
     async (payload) => {
       const files = payload.files.map((file) => ({
@@ -248,6 +264,46 @@ describe("changed-file glob detection", () => {
     expect(detected.changed).not.toContain("/workspace/src/old.ts");
     expect(detected.changed).not.toContain("/workspace/src/keep.ts");
   }, 30000);
+
+  it("keeps a path that was deleted and created again", async () => {
+    const { bridge: live } = await workspaceWithBiome({
+      "/workspace/src/a.ts": "export const a = 1;\n",
+    });
+    const vfs = memoryVfs();
+    vfs.writeFile("/workspace/src/a.ts");
+    await writeBiomeRev(vfs.store, vfs.rev());
+    vfs.deleteFile("/workspace/src/a.ts");
+    vfs.writeFile("/workspace/src/a.ts");
+    const detected = await detectChangedBiomeFiles(live, {
+      cwd: "/workspace",
+      globs: DEFAULT_BIOME_GLOBS,
+      vfs: vfs.db,
+      revStore: vfs.store,
+    });
+    expect(detected.changed).toEqual(["/workspace/src/a.ts"]);
+  }, 30000);
+
+  it("does not advance another cwd's cursor", async () => {
+    const { bridge: live } = await workspaceWithBiome({
+      "/workspace/pkg-a/x.ts": "export const x = 1;\n",
+      "/workspace/pkg-b/y.ts": "export const y = 1;\n",
+    });
+    const vfs = memoryVfs();
+    vfs.writeFile("/workspace/pkg-a/x.ts");
+    vfs.writeFile("/workspace/pkg-b/y.ts");
+    await writeBiomeRev(vfs.store, 0);
+    vfs.writeFile("/workspace/pkg-a/x.ts");
+    vfs.writeFile("/workspace/pkg-b/y.ts");
+    await writeBiomeRev(vfs.store, vfs.rev(), { cwd: "/workspace/pkg-a", globs: DEFAULT_BIOME_GLOBS });
+    const pkgB = await detectChangedBiomeFiles(live, {
+      cwd: "/workspace/pkg-b",
+      globs: DEFAULT_BIOME_GLOBS,
+      vfs: vfs.db,
+      revStore: vfs.store,
+    });
+    expect(pkgB.changed).toEqual(["/workspace/pkg-b/y.ts"]);
+    expect(await vfs.store.get(biomeRevScopeKey({ cwd: "/workspace/pkg-a", globs: DEFAULT_BIOME_GLOBS }))).toBe(vfs.rev());
+  }, 30000);
 });
 
 describe("Biome 2.6.12 on the worker fs", () => {
@@ -286,6 +342,100 @@ describe("Biome 2.6.12 on the worker fs", () => {
     expect(result.exitCode, result.stderr).toBe(0);
     expect(await fs.readFile("/workspace/biome.json")).toContain("formatter");
   });
+
+  it("keeps a failed check visible on the next path-less run", async () => {
+    const vfs = memoryVfs();
+    vfs.writeFile("/workspace/biome.json");
+    vfs.writeFile("/workspace/src/a.ts");
+    await writeBiomeRev(vfs.store, 0);
+    const extra = {
+      "/workspace/biome.json": JSON.stringify({ linter: { enabled: true, rules: { preset: "recommended" } } }),
+      "/workspace/src/a.ts": "debugger;\n",
+    };
+    const first = await runProject(["lint"], extra, { changedOnly: true, vfs: vfs.db, revStore: vfs.store });
+    expect(first.result.exitCode).toBe(1);
+    expect(first.result.loadedPaths).toContain("/workspace/src/a.ts");
+    expect(await vfs.store.get(biomeRevScopeKey({ cwd: "/workspace", globs: DEFAULT_BIOME_GLOBS }))).toBeUndefined();
+    const second = await runProject(["lint"], extra, { changedOnly: true, vfs: vfs.db, revStore: vfs.store });
+    expect(second.result.exitCode).toBe(1);
+    expect(second.result.loadedPaths).toContain("/workspace/src/a.ts");
+    expect(second.result.stderr).toContain("noDebugger");
+  }, 30000);
+
+  it("merges relative extends before formatting", async () => {
+    const { fs, result } = await runProject(["format", "--write", "src/index.ts"], {
+      "/workspace/biome.json": JSON.stringify({ extends: ["./base.json"] }),
+      "/workspace/base.json": JSON.stringify({ formatter: { enabled: true, indentStyle: "space", indentWidth: 2 } }),
+      "/workspace/src/index.ts": "function f() {\nreturn 1\n}\n",
+    });
+    expect(result.exitCode, result.stderr + result.stdout).toBe(0);
+    expect(await fs.readFile("/workspace/src/index.ts")).toBe("function f() {\n  return 1;\n}\n");
+  }, 30000);
+
+  it("rejects a missing path and a broken biome.json", async () => {
+    const missing = await runProject(["check", "srcc"], {
+      "/workspace/src/index.ts": "export const value = 1;\n",
+    });
+    expect(missing.result.exitCode).toBe(1);
+    expect(missing.result.stderr).toContain("srcc");
+
+    const broken = await runProject(["format", "--write", "."], {
+      "/workspace/biome.json": "{",
+      "/workspace/src/index.ts": "const value = 1\n",
+    });
+    expect(broken.result.exitCode).toBe(1);
+    expect(broken.result.stderr).toContain("biome.json");
+    expect(await broken.fs.readFile("/workspace/src/index.ts")).toBe("const value = 1\n");
+  }, 30000);
+
+  it("reports a syntax error and still checks the other files", async () => {
+    const { result } = await runProject(["check", "src"], {
+      "/workspace/biome.json": JSON.stringify({
+        formatter: { enabled: true },
+        linter: { enabled: true, rules: { preset: "recommended" } },
+      }),
+      "/workspace/src/bad.ts": "function f( {\n",
+      "/workspace/src/good.ts": "debugger;\n",
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("bad.ts");
+    expect(result.stderr).toContain("noDebugger");
+    expect(result.stderr).not.toContain("is not valid JSON");
+  }, 30000);
+
+  it("does not rewrite files excluded by files.includes", async () => {
+    const { fs, result } = await runProject(["check", "--write", "."], {
+      "/workspace/biome.json": JSON.stringify({
+        files: { includes: ["src/**"] },
+        formatter: { enabled: true, indentStyle: "space", indentWidth: 2 },
+      }),
+      "/workspace/src/index.ts": "function f() {\nreturn 1\n}\n",
+      "/workspace/dist/bundle.js": "function f() {\nreturn 1\n}\n",
+    });
+    expect(result.exitCode, result.stderr + result.stdout).toBe(0);
+    expect(await fs.readFile("/workspace/src/index.ts")).toBe("function f() {\n  return 1;\n}\n");
+    expect(await fs.readFile("/workspace/dist/bundle.js")).toBe("function f() {\nreturn 1\n}\n");
+  }, 30000);
+
+  it("falls back when the snapshot is over the worker byte cap", async () => {
+    const big = `${"x".repeat(BIOME_SNAPSHOT_BYTES)}\n`;
+    const { result } = await runProject(["check", "src/big.ts"], {
+      "/workspace/src/big.ts": big,
+    });
+    expect(result.fallback).toContain("snapshot");
+  }, 30000);
+
+  it("clears a safe lint fix before reporting diagnostics", async () => {
+    const { fs, result } = await runProject(["lint", "--write", "src/index.ts"], {
+      "/workspace/biome.json": JSON.stringify({
+        linter: { enabled: true, rules: { preset: "recommended" } },
+      }),
+      "/workspace/src/index.ts": "let value = 1;\nconsole.log(value);\n",
+    });
+    expect(await fs.readFile("/workspace/src/index.ts")).toBe("const value = 1;\nconsole.log(value);\n");
+    expect(result.stderr).not.toContain("useConst");
+    expect(result.exitCode, result.stderr + result.stdout).toBe(0);
+  }, 30000);
 });
 
 describe("biome fallback and entry points", () => {

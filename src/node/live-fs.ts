@@ -52,7 +52,7 @@ export function createLiveFs(options: {
   afterRead?: (path: string) => Promise<void> | void;
 }): LiveFs {
   /** Last ranged read. Sequential 1 MiB ranges of one large file reuse these bytes. */
-  let rangeCache: { path: string; data: Uint8Array } | null = null;
+  let rangeCache: { path: string; data: Uint8Array; size: number; mtimeMs: number } | null = null;
   return {
     async call(op, payload) {
       try {
@@ -152,13 +152,22 @@ async function read(
   options: Parameters<typeof createLiveFs>[0],
   path: string,
   payload: Record<string, unknown>,
-  rangeCache: { path: string; data: Uint8Array } | null,
-  setRangeCache: (next: { path: string; data: Uint8Array } | null) => void,
+  rangeCache: { path: string; data: Uint8Array; size: number; mtimeMs: number } | null,
+  setRangeCache: (next: { path: string; data: Uint8Array; size: number; mtimeMs: number } | null) => void,
 ): Promise<LiveResponse> {
   const ranged = payload.offset != null || payload.length != null;
-  const data = ranged && rangeCache?.path === path ? rangeCache.data : await readBytes(options, path);
-  if (ranged) setRangeCache({ path, data });
-  else setRangeCache(null);
+  const stated = ranged ? await statPath(options, path, true) : null;
+  const reusable =
+    ranged &&
+    rangeCache?.path === path &&
+    stated?.kind === "file" &&
+    rangeCache.size === stated.size &&
+    rangeCache.mtimeMs === stated.mtimeMs;
+  const data = reusable ? rangeCache!.data : await readBytes(options, path);
+  if (ranged) {
+    const stamp = stated ?? (await statPath(options, path, true));
+    setRangeCache({ path, data, size: stamp.size, mtimeMs: stamp.mtimeMs });
+  } else setRangeCache(null);
   if (!ranged && data.byteLength > FS_MESSAGE_BYTES) {
     return err("ERR_FS_FILE_TOO_LARGE", `${path} is ${data.byteLength} bytes; open it and read a range`);
   }
@@ -211,14 +220,14 @@ async function statPath(
   const hit = resolveMount(options.manifest, path);
   if (hit && !hit.linkPath) {
     if (hit.kind === "symlink" && !follow) {
-      return { kind: "symlink", mode: 0o777, size: (hit.target ?? "").length, mtimeMs: Date.now() };
+      return { kind: "symlink", mode: 0o777, size: (hit.target ?? "").length, mtimeMs: 0 };
     }
     const stated = await statMount(options.bucket, hit.kind === "symlink" && hit.target ? (resolveMount(options.manifest, hit.target) ?? hit) : hit);
     return {
       kind: stated.kind === "symlink" ? "symlink" : stated.kind === "dir" ? "dir" : "file",
       mode: stated.mode & 0o777,
       size: stated.size,
-      mtimeMs: Date.now(),
+      mtimeMs: 0,
     };
   }
   const file = follow ? (hit?.linkPath ?? path) : path;

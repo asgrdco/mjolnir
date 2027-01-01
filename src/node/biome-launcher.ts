@@ -15,8 +15,21 @@ export default {
       path: file.path,
       content: decode(file.dataBase64),
     }));
-    const result = runBiomeCommand(bg, { ...input, files }, memoryBytes);
-    return Response.json(result);
+    try {
+      const result = runBiomeCommand(bg, { ...input, files }, memoryBytes);
+      return Response.json(result);
+    } catch (error) {
+      return Response.json(
+        {
+          stdout: "",
+          stderr: "biome: " + (error instanceof Error ? error.message : error) + "\\n",
+          exitCode: 1,
+          writes: [],
+          memoryBytes,
+        },
+        { status: 500 },
+      );
+    }
   },
 };
 

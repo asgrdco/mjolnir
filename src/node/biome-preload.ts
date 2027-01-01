@@ -4,11 +4,13 @@ import {
   detectChangedBiomeFiles,
   listMatchingFiles,
   writeBiomeRev,
+  type BiomeRevScope,
   type BiomeRevStore,
   type VfsQuery,
 } from "./biome-changed.js";
 import { parseBiomeArgs } from "./biome-cli.js";
-import { parseJsonc } from "./biome-jsonc.js";
+import { extendSpecs, mergeBiomeConfig, parseBiomeConfig } from "./biome-config.js";
+import { BIOME_SNAPSHOT_BYTES } from "./limits.js";
 import { normalizeAbs, posix } from "./paths.js";
 import type { FsBridge } from "./promise-fs.js";
 import { readBridgeFile } from "./tsc-preload.js";
@@ -25,6 +27,7 @@ export interface BiomeSnapshot {
   targets: string[];
   loadedPaths: string[];
   nextRev: number | null;
+  bytes: number;
 }
 
 export interface PreloadBiomeOptions {
@@ -34,6 +37,14 @@ export interface PreloadBiomeOptions {
   changedOnly: boolean;
   vfs?: VfsQuery;
   revStore?: BiomeRevStore;
+}
+
+export class BiomePreloadError extends Error {
+  readonly fallback: boolean;
+  constructor(message: string, fallback = false) {
+    super(message);
+    this.fallback = fallback;
+  }
 }
 
 const CONFIG_NAMES = ["biome.json", "biome.jsonc"];
@@ -68,12 +79,26 @@ export async function preloadBiomeSnapshot(bridge: FsBridge, options: PreloadBio
       loaded.add(extra.path);
     }
   }
+  if (useIgnoreFile(config.configuration)) {
+    for (const ignore of await loadIgnoreFiles(bridge, cwd, targets)) {
+      if (loaded.has(ignore.path)) continue;
+      files.push(ignore);
+      loaded.add(ignore.path);
+    }
+  }
   for (const path of targets) {
     if (loaded.has(path)) continue;
     const bytes = await readBridgeFile(bridge, path);
     if (!bytes) continue;
     files.push({ path, content: new TextDecoder().decode(bytes) });
     loaded.add(path);
+  }
+  const bytes = files.reduce((sum, file) => sum + Buffer.byteLength(file.content), 0);
+  if (bytes > BIOME_SNAPSHOT_BYTES) {
+    throw new BiomePreloadError(
+      `biome: snapshot is ${bytes} bytes, over the ${BIOME_SNAPSHOT_BYTES} byte worker limit`,
+      true,
+    );
   }
   return {
     files,
@@ -82,11 +107,12 @@ export async function preloadBiomeSnapshot(bridge: FsBridge, options: PreloadBio
     targets,
     loadedPaths: [...loaded],
     nextRev: resolved.nextRev,
+    bytes,
   };
 }
 
-export async function recordBiomeRev(store: BiomeRevStore, rev: number): Promise<void> {
-  await writeBiomeRev(store, rev);
+export async function recordBiomeRev(store: BiomeRevStore, rev: number, scope: BiomeRevScope): Promise<void> {
+  await writeBiomeRev(store, rev, scope);
 }
 
 async function resolveTargets(
@@ -106,12 +132,16 @@ async function resolveTargets(
     for (const raw of options.parsedPaths) {
       const full = raw.startsWith("/") ? normalizeAbs(raw) : normalizeAbs(posix.join(options.cwd, raw));
       const stated = await bridge.call("stat", { path: full });
-      if (stated.stat?.kind === "dir") {
+      if (stated.error || !stated.stat) {
+        throw new BiomePreloadError(`biome: ${raw} does not exist`);
+      }
+      if (stated.stat.kind === "dir") {
         const nested = await listMatchingFiles(bridge, full, options.globs);
         out.push(...nested);
-      } else if (stated.stat?.kind === "file") {
-        // Explicit file arguments load that file only. Do not walk siblings.
+      } else if (stated.stat.kind === "file") {
         out.push(full);
+      } else {
+        throw new BiomePreloadError(`biome: ${raw} is not a file or directory`);
       }
     }
     return { targets: [...new Set(out)].sort(), nextRev: null };
@@ -153,17 +183,14 @@ async function loadConfig(
       const bytes = await readBridgeFile(bridge, path);
       if (!bytes) continue;
       const text = new TextDecoder().decode(bytes);
-      let configuration: Record<string, unknown> = {};
+      let parsed: Record<string, unknown>;
       try {
-        const parsed = parseJsonc(text);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          configuration = parsed as Record<string, unknown>;
-        }
-      } catch {
-        configuration = {};
+        parsed = parseBiomeConfig(text, path);
+      } catch (error) {
+        throw new BiomePreloadError(error instanceof Error ? error.message : String(error));
       }
-      const extendsPaths = await loadExtends(bridge, dir, configuration);
-      return { path, text, configuration, extendsPaths };
+      const loaded = await loadExtendedConfig(bridge, dir, parsed, new Set([path]));
+      return { path, text, configuration: loaded.configuration, extendsPaths: loaded.files };
     }
     const parent = posix.dirname(dir);
     if (parent === dir) break;
@@ -172,22 +199,86 @@ async function loadConfig(
   return { path: null, text: "", configuration: {}, extendsPaths: [] };
 }
 
-async function loadExtends(
+async function loadExtendedConfig(
   bridge: FsBridge,
   dir: string,
   configuration: Record<string, unknown>,
-): Promise<BiomeSnapshotFile[]> {
-  const ext = configuration.extends;
-  const specs = Array.isArray(ext) ? ext : typeof ext === "string" ? [ext] : [];
+  seen: Set<string>,
+): Promise<{ configuration: Record<string, unknown>; files: BiomeSnapshotFile[] }> {
+  let merged: Record<string, unknown> = {};
   const files: BiomeSnapshotFile[] = [];
-  for (const spec of specs) {
-    if (typeof spec !== "string" || spec === "//" || !spec.startsWith(".")) continue;
-    const path = normalizeAbs(posix.join(dir, spec.endsWith(".json") || spec.endsWith(".jsonc") ? spec : `${spec}.json`));
+  for (const spec of extendSpecs(configuration)) {
+    const path = await resolveExtendPath(bridge, dir, spec);
+    if (!path) throw new BiomePreloadError(`biome: cannot resolve extends ${spec}`);
+    if (seen.has(path)) throw new BiomePreloadError(`biome: circular extends ${path}`);
+    seen.add(path);
+    const bytes = await readBridgeFile(bridge, path);
+    if (!bytes) throw new BiomePreloadError(`biome: cannot read extends ${path}`);
+    const text = new TextDecoder().decode(bytes);
+    files.push({ path, content: text });
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = parseBiomeConfig(text, path);
+    } catch (error) {
+      throw new BiomePreloadError(error instanceof Error ? error.message : String(error));
+    }
+    const nested = await loadExtendedConfig(bridge, posix.dirname(path), parsed, seen);
+    files.push(...nested.files);
+    merged = mergeBiomeConfig(merged, nested.configuration);
+  }
+  const own = { ...configuration };
+  delete own.extends;
+  return { configuration: mergeBiomeConfig(merged, own), files };
+}
+
+async function resolveExtendPath(bridge: FsBridge, dir: string, spec: string): Promise<string | null> {
+  const candidates: string[] = [];
+  if (spec.startsWith(".")) {
+    const base = normalizeAbs(posix.join(dir, spec));
+    candidates.push(base);
+    if (!spec.endsWith(".json") && !spec.endsWith(".jsonc")) {
+      candidates.push(`${base}.json`, `${base}.jsonc`);
+    }
+  } else {
+    let current = dir;
+    for (;;) {
+      candidates.push(posix.join(current, "node_modules", spec));
+      candidates.push(posix.join(current, "node_modules", spec, "biome.json"));
+      const parent = posix.dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  }
+  for (const path of candidates) {
+    const stated = await bridge.call("stat", { path });
+    if (stated.stat?.kind === "file") return path;
+  }
+  return null;
+}
+
+async function loadIgnoreFiles(bridge: FsBridge, cwd: string, targets: string[]): Promise<BiomeSnapshotFile[]> {
+  const dirs = new Set<string>([cwd, "/workspace"]);
+  for (const target of targets) {
+    let dir = posix.dirname(target);
+    while (dir && dir !== "/") {
+      dirs.add(dir);
+      if (dir === cwd || dir === "/workspace") break;
+      dir = posix.dirname(dir);
+    }
+  }
+  const files: BiomeSnapshotFile[] = [];
+  for (const dir of dirs) {
+    const path = posix.join(dir, ".gitignore");
     const bytes = await readBridgeFile(bridge, path);
     if (!bytes) continue;
     files.push({ path, content: new TextDecoder().decode(bytes) });
   }
   return files;
+}
+
+function useIgnoreFile(configuration: Record<string, unknown>): boolean {
+  const vcs = configuration.vcs;
+  return Boolean(vcs && typeof vcs === "object" && !Array.isArray(vcs) && (vcs as { useIgnoreFile?: unknown }).useIgnoreFile === true);
 }
 
 export function encodeSnapshotFiles(files: BiomeSnapshotFile[]): Array<{ path: string; dataBase64: string }> {
