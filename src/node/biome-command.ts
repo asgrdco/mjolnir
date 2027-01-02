@@ -56,22 +56,25 @@ export async function biomeCommand(
   scriptPath?: string,
 ): Promise<CommandResult> {
   const options = resolveBiomeOptions(deps.biome);
-  const fallback = async () =>
-    deps.env.MJOLNIR.exec(["biome", ...args].map(quoteSh).join(" "), {
+  const fallback = async (reason: string) => {
+    console.warn(`mjolnir: biome falling back to the container: ${reason}`);
+    return deps.env.MJOLNIR.exec(["biome", ...args].map(quoteSh).join(" "), {
       cwd: ctx.cwd,
       env: envRecord(ctx.env),
       backend: "container",
     });
+  };
 
-  if (!options.enabled) return fallback();
-  if (unsupportedBiomeReason(args)) return fallback();
+  if (!options.enabled) return fallback("biome is disabled");
+  const unsupported = unsupportedBiomeReason(args);
+  if (unsupported) return fallback(`unsupported flag or subcommand ${unsupported}`);
 
   const parsed = parseBiomeArgs(args);
   const manifest = await findManifest(ctx.fs, ctx.cwd);
   const reader = createReader(ctx.fs, deps.env.PACKAGES, manifest);
   const install = await findWasmBundler(reader, ctx.cwd, scriptPath);
-  if (!install && parsed.command !== "help") return fallback();
-  if (!deps.env.MJOLNIR.runBiome) return fallback();
+  if (!install && parsed.command !== "help") return fallback("@biomejs/wasm-bundler is not installed");
+  if (!deps.env.MJOLNIR.runBiome) return fallback("worker Biome runner is unavailable");
 
   const live = createLiveFs({
     fs: ctx.fs,
@@ -91,7 +94,7 @@ export async function biomeCommand(
       changedOnly: options.changedOnly,
       bridge,
     });
-    if (result.fallback) return fallback();
+    if (result.fallback) return fallback(String(result.fallback));
     return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
   } catch (error) {
     return {

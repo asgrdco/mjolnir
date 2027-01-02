@@ -126,6 +126,7 @@ export async function runBiomeJob(
       loadedPaths: [],
       memoryBytes: 0,
       wasmBytes: 0,
+      fallback: `cannot read ${input.wasmPath}`,
     };
   }
   const glue = await readBridgeFile(bridge, input.gluePath);
@@ -137,6 +138,7 @@ export async function runBiomeJob(
       loadedPaths: [],
       memoryBytes: 0,
       wasmBytes: wasm.byteLength,
+      fallback: `cannot read ${input.gluePath}`,
     };
   }
 

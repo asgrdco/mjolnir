@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { resetWorkerCliHandlers } from "../src/node/cli-handlers.js";
 import {
@@ -545,13 +545,50 @@ describe("Biome 2.6.12 on the worker fs", () => {
 });
 
 describe("biome fallback and entry points", () => {
+  it("logs the reason when biome is disabled", async () => {
+    const { fs } = await workspaceWithBiome();
+    const calls: string[] = [];
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const result = await biomeCommand(["check"], { fs, cwd: "/workspace", env: {} }, { ...deps(calls), biome: false });
+      expect(calls[0]).toMatch(/^container:/);
+      expect(result.stdout).toBe("container\n");
+      expect(warn).toHaveBeenCalledWith("mjolnir: biome falling back to the container: biome is disabled");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("falls back when wasm-bundler is missing", async () => {
     const { fs } = await workspaceWithBiome();
     await fs.rm("/workspace/node_modules/@biomejs/wasm-bundler/biome_wasm_bg.wasm");
     const calls: string[] = [];
-    const result = await biomeCommand(["check"], { fs, cwd: "/workspace", env: {} }, deps(calls));
-    expect(calls[0]).toMatch(/^container:/);
-    expect(result.stdout).toBe("container\n");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const result = await biomeCommand(["check"], { fs, cwd: "/workspace", env: {} }, deps(calls));
+      expect(calls[0]).toMatch(/^container:/);
+      expect(result.stdout).toBe("container\n");
+      expect(warn).toHaveBeenCalledWith(
+        "mjolnir: biome falling back to the container: @biomejs/wasm-bundler is not installed",
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("logs the reason when the worker Biome runner is unavailable", async () => {
+    const { fs } = await workspaceWithBiome();
+    const calls: string[] = [];
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      await biomeCommand(["check"], { fs, cwd: "/workspace", env: {} }, deps(calls));
+      expect(calls[0]).toMatch(/^container:/);
+      expect(warn).toHaveBeenCalledWith(
+        "mjolnir: biome falling back to the container: worker Biome runner is unavailable",
+      );
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("falls back to the container when the host reports an oversized snapshot", async () => {
@@ -568,26 +605,109 @@ describe("biome fallback and entry points", () => {
         fallback: "biome: snapshot is too big",
       }),
     };
-    const result = await biomeCommand(
-      ["check"],
-      { fs, cwd: "/workspace", env: {} },
-      {
-        env: { PACKAGES: memoryBucket(), MJOLNIR: binding },
-        registry: "https://registry.npmjs.org",
-        runnerSource: "",
-        workerCommands: new Set<string>(),
-      },
-    );
-    expect(calls[0]).toMatch(/^container:/);
-    expect(result.stdout).toBe("container\n");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const result = await biomeCommand(
+        ["check"],
+        { fs, cwd: "/workspace", env: {} },
+        {
+          env: { PACKAGES: memoryBucket(), MJOLNIR: binding },
+          registry: "https://registry.npmjs.org",
+          runnerSource: "",
+          workerCommands: new Set<string>(),
+        },
+      );
+      expect(calls[0]).toMatch(/^container:/);
+      expect(result.stdout).toBe("container\n");
+      expect(warn).toHaveBeenCalledWith(
+        "mjolnir: biome falling back to the container: biome: snapshot is too big",
+      );
+    } finally {
+      warn.mockRestore();
+    }
   }, 30000);
 
   it("falls back for --watch without starting Biome", async () => {
     const { fs } = await workspaceWithBiome();
     const calls: string[] = [];
-    await biomeCommand(["check", "--watch"], { fs, cwd: "/workspace", env: {} }, deps(calls));
-    expect(calls).toEqual(["container:'biome' 'check' '--watch'"]);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      await biomeCommand(["check", "--watch"], { fs, cwd: "/workspace", env: {} }, deps(calls));
+      expect(calls).toEqual(["container:'biome' 'check' '--watch'"]);
+      expect(warn).toHaveBeenCalledWith(
+        "mjolnir: biome falling back to the container: unsupported flag or subcommand --watch",
+      );
+    } finally {
+      warn.mockRestore();
+    }
   });
+
+  it("logs the reason when an unsupported subcommand falls back", async () => {
+    const { fs } = await workspaceWithBiome();
+    const calls: string[] = [];
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      await biomeCommand(["migrate"], { fs, cwd: "/workspace", env: {} }, deps(calls));
+      expect(calls[0]).toMatch(/^container:/);
+      expect(warn).toHaveBeenCalledWith(
+        "mjolnir: biome falling back to the container: unsupported flag or subcommand migrate",
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("falls back and logs when the host cannot read the wasm", async () => {
+    const { fs, bridge } = await workspaceWithBiome({
+      "/workspace/src/index.ts": "export const value = 1;\n",
+    });
+    const result = await runBiomeJob(
+      bridge,
+      {
+        wasmPath: "/workspace/missing.wasm",
+        gluePath: "/workspace/node_modules/@biomejs/wasm-bundler/biome_wasm_bg.js",
+        version: "2.6.12",
+        args: ["check", "src/index.ts"],
+        cwd: "/workspace",
+        globs: [...DEFAULT_BIOME_GLOBS],
+        changedOnly: false,
+      },
+      async () => {
+        throw new Error("worker should not start");
+      },
+    );
+    expect(result.fallback).toBe("cannot read /workspace/missing.wasm");
+
+    const calls: string[] = [];
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const binding: MjolnirNodeBinding = {
+        ...baseBinding(calls),
+        runBiome: async () => ({
+          stdout: "",
+          stderr: "biome: cannot read wasm\n",
+          exitCode: 1,
+          fallback: "cannot read /workspace/node_modules/@biomejs/wasm-bundler/biome_wasm_bg.wasm",
+        }),
+      };
+      await biomeCommand(
+        ["check"],
+        { fs, cwd: "/workspace", env: {} },
+        {
+          env: { PACKAGES: memoryBucket(), MJOLNIR: binding },
+          registry: "https://registry.npmjs.org",
+          runnerSource: "",
+          workerCommands: new Set<string>(),
+        },
+      );
+      expect(calls[0]).toMatch(/^container:/);
+      expect(warn).toHaveBeenCalledWith(
+        "mjolnir: biome falling back to the container: cannot read /workspace/node_modules/@biomejs/wasm-bundler/biome_wasm_bg.wasm",
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  }, 30000);
 
   it("lets npx biome and npm run hit the handler", async () => {
     resetWorkerCliHandlers();

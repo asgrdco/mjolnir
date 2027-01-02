@@ -267,12 +267,15 @@ createMjolnir({
 
 `globs` defaults to the list above. `changedOnly` defaults to `true`: `format`, `lint`, and `check` with no paths run only on matching files whose Durable Object `vfs_nodes.rev` is newer than the stored Biome cursor. The first `exec` records that cursor when the workspace has no files yet, so a later clone or write is visible as a higher `rev` and the first path-less check does not walk the tree. A workspace that already has files and no cursor (created before this change) still treats every matching file as changed. After a path-less run that exits 0 the cursor for that cwd and glob set is set to the workspace `rev` captured at scan time. A failed run leaves the cursor in place so the next run still sees those files. Deletes are dropped only when the path has no live file. `biome ci` with no paths still scans every matching file. Explicit file paths load only those files. A missing explicit path exits non-zero. A directory argument loads matching files under that directory. `.` is a directory argument. Only the targeted files plus `biome.json` / `biome.jsonc` (and relative `extends`) are loaded into the snapshot. Extended configs are merged before Biome runs. `files.includes`, protected files, and `.gitignore` when `vcs.useIgnoreFile` is set are applied through Biome. A snapshot over 8 MiB falls back to the container. `node_modules` is not walked.
 
-These modes fall back to the container instead of failing:
+Each container fallback writes `mjolnir: biome falling back to the container:` and the reason to the worker log. These modes fall back to the container instead of failing:
 
 - `--watch`, `--staged`, `--changed`, `--since`
 - daemon commands `start`, `stop`, `lsp-proxy`
 - `migrate` and other unsupported subcommands or flags
 - `@biomejs/wasm-bundler` is not installed
+- the host cannot read the wasm or glue
+- the snapshot is over 8 MiB
+- `biome` is disabled, or the worker Biome runner is unavailable
 
 `format`, `lint`, `check`, and `ci` stay on the worker, including `--write` / `--unsafe` where Biome supports them, explicit file or directory targets, diagnostics, and non-zero exit codes. `--write` writes modified files back asynchronously. `/workspace/node_modules` stays read-only. `init` and `--version` stay on the worker.
 
