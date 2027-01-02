@@ -333,9 +333,9 @@ Every Worker-to-container handoff is a structured event. Nothing falls back sile
 Each event:
 
 1. Writes `mjolnir: <command> falling back to the container: <reason>` with `console.warn`.
-2. Prefixes that same line on the command stderr when a worker handler handed the command off (`tsc`, `node`, `npx`, `npm run`, `child_process`, `gh`).
-3. Calls `onFallback` if you passed one. A throwing hook is logged and does not abort the command.
-4. Attaches to the current `mjolnir.exec` and sets `flagged: true` on the result. Concurrent execs keep separate `runId`s; the shell RPC carries `MJOLNIR_RUN_ID`.
+2. Emits the structured `mjolnir.fallback` event and calls `onFallback` if you passed one. A throwing hook is logged and does not abort the command.
+3. Attaches to the current `mjolnir.exec` and sets `flagged: true` on the result. Concurrent execs keep separate `runId`s; the shell RPC carries `MJOLNIR_RUN_ID`.
+4. Leaves the command's own stderr unchanged.
 
 `@cloudflare/computer` records each backend exec under `workspace.runtime.exec` and exposes `handle.id` / `getExec(id)`. mjolnir stores its own run record in Durable Object storage, keyed by `runId`, and copies those computer exec ids onto `execIds`. The computer observer (`workspace.runtime.exec.spawn`) is a tracing span, not a durable review log, so flagged runs live in mjolnir storage:
 
@@ -360,7 +360,7 @@ A run that stays on the worker is not stored. `getRun` returns `null` for it, an
 
 `gh` falls back only when the worker cannot start (`gh.wasm` fetch, Worker Loader, compile). An error after the gh worker has started is returned as-is so a mutating `gh` command is not run twice.
 
-PR #5 (Biome) and PR #7 (astro) can adopt this after they merge: replace their local `console.warn` / `console.error` fallback helpers with `noteFallback(deps.env.MJOLNIR, { command, handler, reason, detail })` and prefix stderr with the returned line. `MjolnirRouter.recordFallback` is already on the host binding.
+PR #5 (Biome) and PR #7 (astro) can adopt this after they merge: replace their local `console.warn` / `console.error` fallback helpers with `noteFallback(deps.env.MJOLNIR, { command, handler, reason, detail, runId })` and leave the container command's stderr unchanged. `MjolnirRouter.recordFallback` is already on the host binding.
 
 ### Which backend
 

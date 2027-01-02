@@ -52,7 +52,7 @@ export interface FallbackBinding {
   recordFallback?(event: FallbackEventInput): Promise<void> | void;
 }
 
-/** One console / stderr line. Matches the Biome and astro fallback wording. */
+/** One console line. Command stderr is left unchanged. */
 export function fallbackLogLine(command: string, reason: string): string {
   return `mjolnir: ${command} falling back to the container: ${reason}`;
 }
@@ -109,13 +109,13 @@ export function isFlaggedRunIndex(value: unknown): value is FlaggedRunIndex {
 }
 
 /**
- * Record a fallback and return the stderr prefix line.
- * Host `recordFallback` logs; unit tests without that method log here.
+ * Record a fallback. Host `recordFallback` logs; unit tests without that
+ * method log here. Command stderr is not modified.
  */
 export async function noteFallback(
   binding: FallbackBinding | undefined,
   input: FallbackEventInput,
-): Promise<string> {
+): Promise<void> {
   const line = fallbackLogLine(input.command, input.reason);
   try {
     if (binding?.recordFallback) await binding.recordFallback(input);
@@ -123,9 +123,4 @@ export async function noteFallback(
   } catch (error) {
     console.warn(`${line} (record failed: ${error instanceof Error ? error.message : error})`);
   }
-  return line;
-}
-
-export function withFallbackStderr(line: string, stderr: string): string {
-  return stderr ? `${line}\n${stderr}` : `${line}\n`;
 }

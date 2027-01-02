@@ -1,6 +1,6 @@
 import { RpcTarget } from "cloudflare:workers";
 
-import { noteFallback, runIdFromEnv, withFallbackStderr } from "../fallback-event.js";
+import { noteFallback, runIdFromEnv } from "../fallback-event.js";
 import type { WorkerCliHandler } from "./cli-handlers.js";
 import { registerWorkerCli } from "./cli-handlers.js";
 import type { CommandCtx, CommandResult, NodeDeps } from "./commands.js";
@@ -39,19 +39,18 @@ export async function tscCommand(
   scriptPath?: string,
 ): Promise<CommandResult> {
   const fallback = async (reason: string) => {
-    const line = await noteFallback(deps.env.MJOLNIR, {
+    await noteFallback(deps.env.MJOLNIR, {
       command: "tsc",
       handler: "tsc",
       reason,
       detail: args.join(" "),
       runId: runIdFromEnv(ctx.env),
     });
-    const result = await deps.env.MJOLNIR.exec(["tsc", ...args].map(quoteSh).join(" "), {
+    return deps.env.MJOLNIR.exec(["tsc", ...args].map(quoteSh).join(" "), {
       cwd: ctx.cwd,
       env: envRecord(ctx.env),
       backend: "container",
     });
-    return { ...result, stderr: withFallbackStderr(line, result.stderr) };
   };
 
   const unsupported = unsupportedTscReason(args);

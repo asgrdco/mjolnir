@@ -2,7 +2,7 @@ import { RpcTarget } from "cloudflare:workers";
 
 import { createGhWasmCache, type GhWasmFetch } from "../gh/load.js";
 import { GH_WORKER_MAIN, ghWorkerModules } from "../gh/worker.js";
-import { fallbackLogLine, runIdFromEnv, withFallbackStderr, type FallbackEventInput } from "../fallback-event.js";
+import { fallbackLogLine, runIdFromEnv, type FallbackEventInput } from "../fallback-event.js";
 import { decideBackend } from "../routing.js";
 import type { MjolnirExecOptions, RouteDecision } from "../types.js";
 import { NODE_FS_HOST } from "./limits.js";
@@ -275,12 +275,11 @@ export class MjolnirRouter extends RpcTarget {
       console.warn(`${line} (record failed: ${error instanceof Error ? error.message : error})`);
     }
     if (!this.deps.recordFallback) console.warn(line);
-    const result = await this.deps.exec(command, {
+    return this.deps.exec(command, {
       cwd: request.cwd,
       env: request.env,
       backend: "container",
     });
-    return { stdout: result.stdout, stderr: withFallbackStderr(line, result.stderr), exitCode: result.exitCode };
   }
 
   async runNode(request: { modules: Record<string, string>; input: RunInput; bridge?: unknown }): Promise<RunResult> {

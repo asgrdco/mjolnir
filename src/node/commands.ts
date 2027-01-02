@@ -1,6 +1,6 @@
 import { RpcTarget } from "cloudflare:workers";
 
-import { noteFallback, runIdFromEnv, withFallbackStderr } from "../fallback-event.js";
+import { noteFallback, runIdFromEnv } from "../fallback-event.js";
 import { bundleGraph, GraphFallback } from "./bundle.js";
 import { dispatchWorkerCli } from "./cli-handlers.js";
 import type { HostFs } from "./host-fs.js";
@@ -228,19 +228,18 @@ async function runNode(ctx: CommandCtx, deps: NodeDeps, launch: NodeLaunch): Pro
   } catch (error) {
     if (error instanceof GraphFallback && launch.fallbackCommand) {
       const command = launch.argv[0] === "npx" ? "npx" : "node";
-      const line = await noteFallback(deps.env.MJOLNIR, {
+      await noteFallback(deps.env.MJOLNIR, {
         command,
         handler: command,
         reason: `${error.reason}: ${error.message}`,
         detail: error.message,
         runId: runIdFromEnv(ctx.env),
       });
-      const result = await deps.env.MJOLNIR.exec(launch.fallbackCommand, {
+      return deps.env.MJOLNIR.exec(launch.fallbackCommand, {
         cwd: ctx.cwd,
         env: envRecord(ctx.env),
         backend: "container",
       });
-      return { ...result, stderr: withFallbackStderr(line, result.stderr) };
     }
     throw error;
   }
@@ -352,15 +351,14 @@ async function runNpmScript(ctx: CommandCtx, deps: NodeDeps, event: string, forw
     execContainer: async (command, childEnv) => {
       const decision = await deps.env.MJOLNIR.decide(command);
       const reason = npmRunFallbackReason(decision);
-      const line = await noteFallback(deps.env.MJOLNIR, {
+      await noteFallback(deps.env.MJOLNIR, {
         command: `npm run ${event}`,
         handler: "npm-run",
         reason,
         detail: command,
         runId: runIdFromEnv(ctx.env),
       });
-      const result = await deps.env.MJOLNIR.exec(command, { cwd: ctx.cwd, env: childEnv, backend: "container" });
-      return { ...result, stderr: withFallbackStderr(line, result.stderr) };
+      return deps.env.MJOLNIR.exec(command, { cwd: ctx.cwd, env: childEnv, backend: "container" });
     },
   });
   return { stdout: header + result.stdout, stderr: result.stderr, exitCode: result.exitCode };
@@ -383,15 +381,14 @@ async function routeCommand(command: string, ctx: CommandCtx, deps: NodeDeps, en
     execContainer: async (script, nextEnv) => {
       const decision = await deps.env.MJOLNIR.decide(script);
       const reason = npmRunFallbackReason(decision);
-      const line = await noteFallback(deps.env.MJOLNIR, {
+      await noteFallback(deps.env.MJOLNIR, {
         command: script,
         handler: "child_process",
         reason,
         detail: script,
         runId: runIdFromEnv(ctx.env),
       });
-      const result = await deps.env.MJOLNIR.exec(script, { cwd: ctx.cwd, env: nextEnv, backend: "container" });
-      return { ...result, stderr: withFallbackStderr(line, result.stderr) };
+      return deps.env.MJOLNIR.exec(script, { cwd: ctx.cwd, env: nextEnv, backend: "container" });
     },
   });
 }

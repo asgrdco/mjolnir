@@ -25,7 +25,6 @@ export {
   noteFallback,
   runIdFromEnv,
   runStorageKey,
-  withFallbackStderr,
   type FallbackBinding,
   type FallbackEvent,
   type FallbackEventInput,

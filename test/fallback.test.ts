@@ -173,8 +173,9 @@ describe("fallback events", () => {
       runnerSource: "",
       workerCommands: new Set(),
     });
-    expect(watch.stderr).toContain(fallbackLogLine("tsc", "unsupported flag --watch"));
+    expect(watch.stderr).not.toContain("falling back to the container");
     expect(events.at(-1)).toMatchObject({ handler: "tsc", reason: "unsupported flag --watch" });
+    expect(warn).toHaveBeenCalledWith(fallbackLogLine("tsc", "unsupported flag --watch"));
 
     await fs.rm("/workspace/node_modules/typescript/lib/_tsc.js");
     const missing = await tscCommand(["--version"], { fs, cwd: "/workspace", env: {} }, {
@@ -183,7 +184,7 @@ describe("fallback events", () => {
       runnerSource: "",
       workerCommands: new Set(),
     });
-    expect(missing.stderr).toContain("no JavaScript compiler (_tsc.js)");
+    expect(missing.stderr).not.toContain("falling back to the container");
     expect(events.at(-1)?.reason).toMatch(/no JavaScript compiler/);
 
     const { fs: withCompiler } = await workspaceWithTypescript(
@@ -196,7 +197,8 @@ describe("fallback events", () => {
       runnerSource: "",
       workerCommands: new Set(),
     });
-    expect(project.stderr).toContain("watchOptions");
+    expect(project.stderr).not.toContain("falling back to the container");
+    expect(events.at(-1)?.reason).toContain("watchOptions");
     expect(warn).toHaveBeenCalled();
   });
 
@@ -212,7 +214,7 @@ describe("fallback events", () => {
       workerCommands: new Set(),
     });
     expect(calls).toEqual(["container:'node' 'sync.js'"]);
-    expect(result.stderr).toContain("sync-fs");
+    expect(result.stderr).not.toContain("falling back to the container");
     expect(events[0]).toMatchObject({ handler: "node", command: "node" });
     expect(events[0]?.reason).toMatch(/sync-fs/);
   });
@@ -238,8 +240,9 @@ describe("fallback events", () => {
       workerCommands: buildWorkerCommands(),
     });
     expect(calls[0]).toMatch(/^container:/);
-    expect(result.stderr).toContain("unsupported-command: make");
+    expect(result.stderr).not.toContain("falling back to the container");
     expect(events[0]).toMatchObject({ handler: "npm-run", command: "npm run build" });
+    expect(events[0]?.reason).toContain("unsupported-command: make");
   });
 
   it("falls gh.wasm failures back to the container with a recorded reason", async () => {
@@ -274,7 +277,7 @@ describe("fallback events", () => {
     const result = await router.runGh({ args: ["api", "user"], cwd: "/workspace", env: {} });
     expect(calls).toEqual(["container:'gh' 'api' 'user'"]);
     expect(result.stdout).toBe("container-gh\n");
-    expect(result.stderr).toContain("failed to fetch gh.wasm");
+    expect(result.stderr).toBe("");
     expect(events[0]).toMatchObject({ handler: "gh", command: "gh" });
     expect(events[0]?.reason).toMatch(/503|gh\.wasm/);
     expect(warn).toHaveBeenCalled();
