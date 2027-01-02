@@ -450,6 +450,36 @@ describe("Biome 2.6.12 on the worker fs", () => {
     expect(result.stderr).not.toContain("is not valid JSON");
   }, 30000);
 
+  it("only lints when the formatter is disabled", async () => {
+    const source = "function f() {\nreturn 1\n}\n";
+    const { fs, result } = await runProject(["check", "src/index.ts"], {
+      "/workspace/biome.json": JSON.stringify({
+        formatter: { enabled: false },
+        linter: { enabled: true, rules: { preset: "recommended" } },
+      }),
+      "/workspace/src/index.ts": source,
+    });
+    expect(result.exitCode, result.stderr + result.stdout).toBe(0);
+    expect(result.stderr).not.toContain("File content differs from formatting output");
+    expect(await fs.readFile("/workspace/src/index.ts")).toBe(source);
+  }, 30000);
+
+  it("does not count a gitignored file toward the snapshot cap", async () => {
+    const ignored = `${"x".repeat(BIOME_SNAPSHOT_BYTES)}\n`;
+    const { result } = await runProject(["lint", "."], {
+      "/workspace/biome.json": JSON.stringify({
+        vcs: { enabled: true, clientKind: "git", useIgnoreFile: true },
+        linter: { enabled: true, rules: { preset: "recommended" } },
+      }),
+      "/workspace/.gitignore": "dist\n",
+      "/workspace/src/index.ts": "export const value = 1;\n",
+      "/workspace/dist/bundle.js": ignored,
+    });
+    expect(result.fallback).toBeUndefined();
+    expect(result.exitCode, result.stderr + result.stdout).toBe(0);
+    expect(result.loadedPaths).not.toContain("/workspace/dist/bundle.js");
+  }, 30000);
+
   it("does not rewrite files excluded by files.includes", async () => {
     const { fs, result } = await runProject(["check", "--write", "."], {
       "/workspace/biome.json": JSON.stringify({

@@ -10,6 +10,7 @@ import {
 } from "./biome-changed.js";
 import { parseBiomeArgs } from "./biome-cli.js";
 import { extendSpecs, mergeBiomeConfig, parseBiomeConfig } from "./biome-config.js";
+import { matchGlob } from "./biome-glob.js";
 import { BIOME_SNAPSHOT_BYTES } from "./limits.js";
 import { normalizeAbs, posix } from "./paths.js";
 import type { FsBridge } from "./promise-fs.js";
@@ -67,7 +68,8 @@ export async function preloadBiomeSnapshot(bridge: FsBridge, options: PreloadBio
     vfs: options.vfs,
     revStore: options.revStore,
   });
-  const targets = resolved.targets;
+  const ignoreFiles = useIgnoreFile(config.configuration) ? await loadIgnoreFiles(bridge, cwd, resolved.targets) : [];
+  const targets = resolved.targets.filter((path) => hostAllowsPath(path, cwd, config.configuration, ignoreFiles));
   const files: BiomeSnapshotFile[] = [];
   const loaded = new Set<string>();
   if (config.path) {
@@ -79,12 +81,10 @@ export async function preloadBiomeSnapshot(bridge: FsBridge, options: PreloadBio
       loaded.add(extra.path);
     }
   }
-  if (useIgnoreFile(config.configuration)) {
-    for (const ignore of await loadIgnoreFiles(bridge, cwd, targets)) {
-      if (loaded.has(ignore.path)) continue;
-      files.push(ignore);
-      loaded.add(ignore.path);
-    }
+  for (const ignore of ignoreFiles) {
+    if (loaded.has(ignore.path)) continue;
+    files.push(ignore);
+    loaded.add(ignore.path);
   }
   for (const path of targets) {
     if (loaded.has(path)) continue;
@@ -279,6 +279,80 @@ async function loadIgnoreFiles(bridge: FsBridge, cwd: string, targets: string[])
 function useIgnoreFile(configuration: Record<string, unknown>): boolean {
   const vcs = configuration.vcs;
   return Boolean(vcs && typeof vcs === "object" && !Array.isArray(vcs) && (vcs as { useIgnoreFile?: unknown }).useIgnoreFile === true);
+}
+
+const PROTECTED_FILES = new Set([
+  "package-lock.json",
+  "yarn.lock",
+  "pnpm-lock.yaml",
+  "bun.lock",
+  "bun.lockb",
+]);
+
+function hostAllowsPath(
+  path: string,
+  cwd: string,
+  configuration: Record<string, unknown>,
+  ignoreFiles: BiomeSnapshotFile[],
+): boolean {
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  if (PROTECTED_FILES.has(name)) return false;
+  const rel = path.startsWith("/workspace/") ? path.slice("/workspace/".length) : path.replace(/^\/+/, "");
+  const fromCwd = path === cwd ? "." : path.startsWith(`${cwd}/`) ? path.slice(cwd.length + 1) : rel;
+  if (!includesAllow(fromCwd, configuration) && !includesAllow(rel, configuration)) return false;
+  if (ignoreFiles.length && gitignored(rel, ignoreFiles)) return false;
+  return true;
+}
+
+function includesAllow(rel: string, configuration: Record<string, unknown>): boolean {
+  const files = configuration.files;
+  if (!files || typeof files !== "object" || Array.isArray(files)) return true;
+  const includes = (files as { includes?: unknown }).includes;
+  if (!Array.isArray(includes) || includes.length === 0) return true;
+  let allowed = false;
+  let sawPositive = false;
+  for (const raw of includes) {
+    if (typeof raw !== "string" || !raw) continue;
+    const negated = raw.startsWith("!");
+    const pattern = (negated ? raw.slice(1) : raw).replace(/^\.\//, "");
+    if (!patternMatches(rel, pattern)) continue;
+    if (negated) allowed = false;
+    else {
+      allowed = true;
+      sawPositive = true;
+    }
+  }
+  return sawPositive ? allowed : includes.every((item) => typeof item === "string" && item.startsWith("!"));
+}
+
+function patternMatches(rel: string, pattern: string): boolean {
+  if (matchGlob(rel, pattern)) return true;
+  if (!pattern.includes("/")) {
+    if (matchGlob(rel, `**/${pattern}`)) return true;
+    if (rel === pattern || rel.startsWith(`${pattern}/`) || rel.includes(`/${pattern}/`)) return true;
+  }
+  if (pattern.endsWith("/**") && (rel === pattern.slice(0, -3) || rel.startsWith(`${pattern.slice(0, -3)}/`))) return true;
+  return false;
+}
+
+function gitignored(rel: string, ignoreFiles: BiomeSnapshotFile[]): boolean {
+  let ignored = false;
+  for (const file of ignoreFiles) {
+    const base = file.path.endsWith("/.gitignore") ? file.path.slice(0, -"/.gitignore".length) : "";
+    const local = base && base !== "/workspace" && rel.startsWith(`${base.slice("/workspace/".length)}/`)
+      ? rel.slice(base.slice("/workspace/".length).length + 1)
+      : rel;
+    if (base && base !== "/workspace" && !rel.startsWith(`${base.slice("/workspace/".length)}/`)) continue;
+    for (const raw of file.content.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line || line.startsWith("#")) continue;
+      const negated = line.startsWith("!");
+      const pattern = (negated ? line.slice(1) : line).replace(/\/$/, "");
+      if (!pattern) continue;
+      if (patternMatches(local, pattern) || patternMatches(rel, pattern)) ignored = !negated;
+    }
+  }
+  return ignored;
 }
 
 export function encodeSnapshotFiles(files: BiomeSnapshotFile[]): Array<{ path: string; dataBase64: string }> {

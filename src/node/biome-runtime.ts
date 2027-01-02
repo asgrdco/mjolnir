@@ -161,7 +161,8 @@ export function runBiomeCommand(api: BiomeWasmApi, input: BiomeRunInput, memoryB
   for (const path of input.targets) {
     const file = input.files.find((item) => item.path === path);
     if (!file) continue;
-    if (!fileIsActive(workspace, opened.projectKey, path, input.command)) continue;
+    const support = fileSupport(workspace, opened.projectKey, path, input.command);
+    if (!support) continue;
     processed.push(path);
     try {
       workspace.openFile({
@@ -171,6 +172,7 @@ export function runBiomeCommand(api: BiomeWasmApi, input: BiomeRunInput, memoryB
       });
 
       if (input.command === "format") {
+        if (!support.format) continue;
         const formatted = workspace.formatFile({ projectKey: opened.projectKey, path });
         if (formatted.code !== file.content) {
           changed += 1;
@@ -180,15 +182,15 @@ export function runBiomeCommand(api: BiomeWasmApi, input: BiomeRunInput, memoryB
         continue;
       }
 
-      const lint = input.command === "lint" || input.command === "check" || input.command === "ci";
-      const format = input.command === "check" || input.command === "ci" || (input.command === "lint" && input.write);
+      const lint = (input.command === "lint" || input.command === "check" || input.command === "ci") && support.lint;
+      const format = support.format && (input.command === "check" || input.command === "ci");
       let source = file.content;
-      if (input.write && (input.command === "lint" || input.command === "check")) {
+      if (input.write && (input.command === "lint" || input.command === "check") && (support.lint || support.format)) {
         const fixed = workspace.fixFile({
           projectKey: opened.projectKey,
           path,
           fixFileMode: input.unsafe ? "safeAndUnsafeFixes" : "safeFixes",
-          shouldFormat: input.command === "check",
+          shouldFormat: input.command === "check" && support.format,
           ruleCategories: ["syntax", "lint"],
         });
         if (fixed.code !== file.content) {
@@ -196,7 +198,7 @@ export function runBiomeCommand(api: BiomeWasmApi, input: BiomeRunInput, memoryB
           workspace.changeFile({ projectKey: opened.projectKey, path, content: fixed.code, version: 1 });
           source = fixed.code;
         }
-      } else if (format && input.command !== "lint") {
+      } else if (format) {
         const formatted = workspace.formatFile({ projectKey: opened.projectKey, path });
         if (formatted.code !== file.content) {
           changed += 1;
@@ -246,19 +248,23 @@ export function runBiomeCommand(api: BiomeWasmApi, input: BiomeRunInput, memoryB
   return { stdout: stdout.join(""), stderr: stderr.join(""), exitCode, writes, memoryBytes };
 }
 
-function fileIsActive(
+function fileSupport(
   workspace: BiomeWorkspace,
   projectKey: number,
   path: string,
   command: BiomeRunInput["command"],
-): boolean {
+): { format: boolean; lint: boolean } | null {
   const features = command === "format" ? ["format"] : command === "lint" ? ["lint"] : ["format", "lint"];
   try {
-    if (workspace.isPathIgnored({ projectKey, path, features: [], ignoreKind: "ancestors" })) return false;
+    if (workspace.isPathIgnored({ projectKey, path, features: [], ignoreKind: "ancestors" })) return null;
     const support = workspace.fileFeatures({ projectKey, path, features, ignoreKind: "ancestors" }).featuresSupported;
-    return features.some((feature) => support[feature] === "supported");
+    const format = support.format === "supported";
+    const lint = support.lint === "supported";
+    if (command === "format") return format ? { format, lint } : null;
+    if (command === "lint") return lint ? { format, lint } : null;
+    return format || lint ? { format, lint } : null;
   } catch {
-    return true;
+    return { format: command !== "lint", lint: command !== "format" };
   }
 }
 
