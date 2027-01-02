@@ -165,10 +165,12 @@ function webpSize(bytes: Uint8Array): { width: number; height: number } | null {
 function svgSize(bytes: Uint8Array, path: string): { width: number; height: number } | null {
   if (!path.toLowerCase().endsWith(".svg")) return null;
   const text = new TextDecoder().decode(bytes);
-  const width = svgLength(text, "width");
-  const height = svgLength(text, "height");
+  const tag = /<svg\b[^>]*>/i.exec(text)?.[0];
+  if (!tag) return null;
+  const width = svgLength(tag, "width");
+  const height = svgLength(tag, "height");
   if (width && height) return { width, height };
-  const viewBox = /viewBox\s*=\s*["']\s*([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s*["']/i.exec(text);
+  const viewBox = /\bviewBox\s*=\s*["']\s*([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s*["']/i.exec(tag);
   if (!viewBox) return null;
   const boxWidth = Number(viewBox[3]);
   const boxHeight = Number(viewBox[4]);
@@ -176,11 +178,13 @@ function svgSize(bytes: Uint8Array, path: string): { width: number; height: numb
   return { width: Math.round(boxWidth), height: Math.round(boxHeight) };
 }
 
-function svgLength(text: string, name: string): number | null {
-  const match = new RegExp(`\\b${name}\\s*=\\s*["']\\s*([\\d.]+)`, "i").exec(text);
+function svgLength(tag: string, name: string): number | null {
+  const match = new RegExp(`(?:^|\\s)${name}\\s*=\\s*["']([^"']+)["']`, "i").exec(tag);
   if (!match) return null;
-  const value = Number(match[1]);
-  return Number.isFinite(value) && value > 0 ? Math.round(value) : null;
+  const value = /^\s*(\d+(?:\.\d+)?)(px)?\s*$/i.exec(match[1] ?? "");
+  if (!value) return null;
+  const size = Number(value[1]);
+  return Number.isFinite(size) && size > 0 ? Math.round(size) : null;
 }
 
 function readU32(bytes: Uint8Array, offset: number): number {

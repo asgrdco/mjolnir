@@ -213,7 +213,7 @@ export default {
               "process.env.NODE_ENV": JSON.stringify("production"),
             },
           },
-          resolve: { conditionNames: ["workerd", "worker", "import", "module", "production", "browser", "default"] },
+          resolve: { conditionNames: ["workerd", "worker", "import", "module", "production", "default", "browser"] },
         });
         try {
           const generated = await bundle.generate({

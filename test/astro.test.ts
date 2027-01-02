@@ -164,6 +164,11 @@ describe("astro project fallback", () => {
     expect(await projectNeedsAstroFallback(memoryReader({ ...supported, "/site/src/pages/legacy.html": "<html></html>" }), "/site")).toBe(
       "unsupported-page",
     );
+    expect(
+      unsupportedAstroConfig(
+        `import asgardSite from "@asgrd/site";\nconst shared = { base: "/docs" };\nexport default defineConfig({ ...shared, integrations: [asgardSite()] });\n`,
+      ),
+    ).toBe("unreadable-config");
   });
 });
 
@@ -270,6 +275,15 @@ describe("astro review fixes", () => {
       "/site/node_modules/pkg/default.js": "export default 'default'",
     });
     expect(await resolveAstroSpecifier(reader, "/site/src/pages/index.astro", "pkg", "/site")).toBe("/site/node_modules/pkg/prod.js");
+    const browserOnly = memoryReader({
+      "/site/node_modules/pkg/package.json": JSON.stringify({
+        name: "pkg",
+        exports: { ".": { browser: "./browser.js", default: "./server.js" } },
+      }),
+      "/site/node_modules/pkg/browser.js": "export default 'browser'",
+      "/site/node_modules/pkg/server.js": "export default 'server'",
+    });
+    expect(await resolveAstroSpecifier(browserOnly, "/site/src/pages/index.astro", "pkg", "/site")).toBe("/site/node_modules/pkg/server.js");
   });
 
   it("reuses the same Rolldown wasm buffer instead of copying it", async () => {
@@ -337,6 +351,10 @@ describe("astro image helpers", () => {
     expect(imageSize(gif, "anim.gif")).toEqual({ width: 32, height: 16 });
     const svg = new TextEncoder().encode(`<svg width="40" height="20" viewBox="0 0 40 20"></svg>`);
     expect(imageSize(svg, "icon.svg")).toEqual({ width: 40, height: 20 });
+    const nested = new TextEncoder().encode(`<svg viewBox="0 0 24 24" height="24"><path stroke-width="1.5"/></svg>`);
+    expect(imageSize(nested, "icon.svg")).toEqual({ width: 24, height: 24 });
+    const percent = new TextEncoder().encode(`<svg width="100%" height="100%" viewBox="0 0 16 8"></svg>`);
+    expect(imageSize(percent, "icon.svg")).toEqual({ width: 16, height: 8 });
   });
 
   it("reads PNG dimensions", () => {

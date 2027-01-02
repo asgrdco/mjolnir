@@ -259,13 +259,14 @@ function topLevelKeys(objectLiteral: string): string[] | null {
     }
     if (ch === "{" || ch === "[" || ch === "(") depth += 1;
     else if (ch === "}" || ch === "]" || ch === ")") depth -= 1;
-    else if (depth === 1 && /[A-Za-z_$]/.test(ch)) {
+    else if (depth === 1 && (ch === "." || ch === "[")) {
+      return null;
+    } else if (depth === 1 && /[A-Za-z_$]/.test(ch)) {
       const rest = objectLiteral.slice(i);
       const match = /^([A-Za-z_$][\w$]*)\s*:/.exec(rest);
-      if (match) {
-        keys.push(match[1] ?? "");
-        i += match[0].length - 1;
-      }
+      if (!match) return null;
+      keys.push(match[1] ?? "");
+      i += match[0].length - 1;
     }
   }
   return keys;
