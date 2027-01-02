@@ -11,11 +11,18 @@ export const RUN_KEY_PREFIX = "mjolnir:run:";
 /** Keep the flagged-run index bounded so one workspace cannot grow without limit. */
 export const FLAGGED_RUN_LIMIT = 1000;
 
+/** Durable Object values are capped at 128 KiB. Keep stored command text well under that. */
+export const COMMAND_STORE_LIMIT = 8 * 1024;
+
+/** Exec env key that names the current mjolnir run across the shell RPC hop. */
+export const RUN_ID_ENV = "MJOLNIR_RUN_ID";
+
 export interface FallbackEventInput {
   command: string;
   handler: string;
   reason: string;
   detail?: string;
+  runId?: string;
 }
 
 export interface FallbackEvent extends FallbackEventInput {
@@ -52,6 +59,19 @@ export function fallbackLogLine(command: string, reason: string): string {
 
 export function runStorageKey(runId: string): string {
   return `${RUN_KEY_PREFIX}${runId}`;
+}
+
+export function truncateStored(value: string, limit = COMMAND_STORE_LIMIT): string {
+  if (value.length <= limit) return value;
+  return `${value.slice(0, limit)}…`;
+}
+
+export function runIdFromEnv(
+  env: Map<string, string> | Record<string, string> | undefined,
+): string | undefined {
+  if (!env) return undefined;
+  const value = env instanceof Map ? env.get(RUN_ID_ENV) : env[RUN_ID_ENV];
+  return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
 export function isFallbackEvent(value: unknown): value is FallbackEvent {
@@ -97,8 +117,12 @@ export async function noteFallback(
   input: FallbackEventInput,
 ): Promise<string> {
   const line = fallbackLogLine(input.command, input.reason);
-  if (binding?.recordFallback) await binding.recordFallback(input);
-  else console.warn(line);
+  try {
+    if (binding?.recordFallback) await binding.recordFallback(input);
+    else console.warn(line);
+  } catch (error) {
+    console.warn(`${line} (record failed: ${error instanceof Error ? error.message : error})`);
+  }
   return line;
 }
 

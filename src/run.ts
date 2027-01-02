@@ -1,5 +1,5 @@
 import { ContainerKeeper } from "./container-keeper.js";
-import type { FallbackEvent } from "./fallback-event.js";
+import { RUN_ID_ENV, type FallbackEvent } from "./fallback-event.js";
 import { decideBackend } from "./routing.js";
 import type { MjolnirExecOptions, MjolnirExecResult, RouteDecision } from "./types.js";
 
@@ -27,11 +27,13 @@ export interface RunRoutedOptions {
   keeper: ContainerKeeper;
   runtime: RoutedExec;
   nested?: boolean;
+  runId?: string;
   recordFallback?: (event: {
     command: string;
     handler: string;
     reason: string;
     detail?: string;
+    runId?: string;
   }) => Promise<unknown>;
   noteExecId?: (execId: string | undefined) => void;
   snapshot?: () => {
@@ -56,7 +58,10 @@ export async function runRoutedCommand(options: RunRoutedOptions): Promise<Mjoln
   const backend = resolveBackend(options.execOptions?.backend, decision, options);
   const useContainer = backend === options.containerBackendId;
   if (!options.nested && useContainer) {
-    await options.recordFallback?.(routerFallback(options.command, options.execOptions?.backend, decision));
+    await options.recordFallback?.({
+      ...routerFallback(options.command, options.execOptions?.backend, decision),
+      runId: options.runId,
+    });
   }
   let container: "reuse" | "start" | undefined;
   if (useContainer) container = await options.keeper.beforeCommand();
@@ -65,7 +70,11 @@ export async function runRoutedCommand(options: RunRoutedOptions): Promise<Mjoln
       backend,
       encoding: "utf8",
       cwd: options.execOptions?.cwd,
-      env: { ...options.env, ...options.execOptions?.env },
+      env: {
+        ...options.env,
+        ...options.execOptions?.env,
+        ...(options.runId ? { [RUN_ID_ENV]: options.runId } : {}),
+      },
       stdin: options.execOptions?.stdin,
       timeoutMs: options.execOptions?.timeoutMs,
     });

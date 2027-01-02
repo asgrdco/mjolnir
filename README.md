@@ -334,15 +334,15 @@ Each event:
 
 1. Writes `mjolnir: <command> falling back to the container: <reason>` with `console.warn`.
 2. Prefixes that same line on the command stderr when a worker handler handed the command off (`tsc`, `node`, `npx`, `npm run`, `child_process`, `gh`).
-3. Calls `onFallback` if you passed one.
-4. Attaches to the current `mjolnir.exec` and sets `flagged: true` on the result.
+3. Calls `onFallback` if you passed one. A throwing hook is logged and does not abort the command.
+4. Attaches to the current `mjolnir.exec` and sets `flagged: true` on the result. Concurrent execs keep separate `runId`s; the shell RPC carries `MJOLNIR_RUN_ID`.
 
 `@cloudflare/computer` records each backend exec under `workspace.runtime.exec` and exposes `handle.id` / `getExec(id)`. mjolnir stores its own run record in Durable Object storage, keyed by `runId`, and copies those computer exec ids onto `execIds`. The computer observer (`workspace.runtime.exec.spawn`) is a tracing span, not a durable review log, so flagged runs live in mjolnir storage:
 
 | Key | Value |
 | --- | --- |
-| `mjolnir:run:<runId>` | `{ runId, command, flagged, fallbacks, backend, startedAt, finishedAt, exitCode, execIds }` |
-| `mjolnir:flagged-runs` | `{ ids: string[] }` — flagged `runId`s, oldest first, capped at 1000 |
+| `mjolnir:run:<runId>` | Flagged runs only: `{ runId, command, flagged, fallbacks, backend, startedAt, finishedAt, exitCode, execIds }`. Command and detail text are truncated before store. |
+| `mjolnir:flagged-runs` | `{ ids: string[] }` — flagged `runId`s, oldest first, capped at 1000. Trimmed run records are deleted. |
 
 Query them from the durable object:
 
@@ -356,7 +356,9 @@ const stored = await mjolnir.getRun(result.runId);
 const flagged = await mjolnir.listFlaggedRuns();
 ```
 
-A run that stays on the worker is stored with `flagged: false` and is omitted from `listFlaggedRuns()`.
+A run that stays on the worker is not stored. `getRun` returns `null` for it, and `listFlaggedRuns()` omits it. Persistence errors are logged and do not change the command result.
+
+`gh` falls back only when the worker cannot start (`gh.wasm` fetch, Worker Loader, compile). An error after the gh worker has started is returned as-is so a mutating `gh` command is not run twice.
 
 PR #5 (Biome) and PR #7 (astro) can adopt this after they merge: replace their local `console.warn` / `console.error` fallback helpers with `noteFallback(deps.env.MJOLNIR, { command, handler, reason, detail })` and prefix stderr with the returned line. `MjolnirRouter.recordFallback` is already on the host binding.
 

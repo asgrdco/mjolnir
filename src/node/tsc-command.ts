@@ -1,6 +1,6 @@
 import { RpcTarget } from "cloudflare:workers";
 
-import { noteFallback, withFallbackStderr } from "../fallback-event.js";
+import { noteFallback, runIdFromEnv, withFallbackStderr } from "../fallback-event.js";
 import type { WorkerCliHandler } from "./cli-handlers.js";
 import { registerWorkerCli } from "./cli-handlers.js";
 import type { CommandCtx, CommandResult, NodeDeps } from "./commands.js";
@@ -44,6 +44,7 @@ export async function tscCommand(
       handler: "tsc",
       reason,
       detail: args.join(" "),
+      runId: runIdFromEnv(ctx.env),
     });
     const result = await deps.env.MJOLNIR.exec(["tsc", ...args].map(quoteSh).join(" "), {
       cwd: ctx.cwd,

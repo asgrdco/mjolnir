@@ -12,7 +12,7 @@ import { assembleMjolnir } from "./assemble.js";
 import { bashTools, createBashTool } from "./bash-tool.js";
 import { ContainerKeeper } from "./container-keeper.js";
 import { FallbackRecorder } from "./fallback.js";
-import type { StoredRun } from "./fallback-event.js";
+import { RUN_ID_ENV, runIdFromEnv, type StoredRun } from "./fallback-event.js";
 import { MjolnirRouter } from "./node/router.js";
 import { decideBackend } from "./routing.js";
 import { runRoutedCommand, type RoutedExec } from "./run.js";
@@ -165,28 +165,27 @@ export function createMjolnir(options: CreateMjolnirOptions): Mjolnir {
       });
     },
     exec(command, execOptions) {
-      const nested = fallbacks.isNested();
-      return fallbacks.run(command, async () => {
+      const requestedRunId = runIdFromEnv(execOptions?.env);
+      return fallbacks.run(command, requestedRunId, async (run, created) => {
+        let result;
         try {
-          const result = await runRoutedCommand({
+          result = await runRoutedCommand({
             command,
             execOptions,
             workerCommands: plan.workerCommands,
             workerBackendId: plan.workerBackendId,
             containerBackendId: plan.containerBackendId,
-            env: plan.env,
+            env: { ...plan.env, [RUN_ID_ENV]: run.runId },
             keeper,
             runtime,
-            nested,
-            recordFallback: (event) => fallbacks.record(event),
+            nested: !created,
+            runId: run.runId,
+            recordFallback: (event) => fallbacks.record({ ...event, runId: event.runId ?? run.runId }),
             noteExecId: (execId) => fallbacks.noteExecId(execId),
             snapshot: () => fallbacks.snapshot(),
           });
-          if (!nested) await fallbacks.persist({ backend: result.backend, exitCode: result.exitCode });
-          const snap = fallbacks.snapshot();
-          return { ...result, runId: snap.runId, flagged: snap.flagged, fallbacks: snap.fallbacks, execIds: snap.execIds };
         } catch (error) {
-          if (!nested) {
+          if (created) {
             await fallbacks.persist({
               backend: execOptions?.backend === "container" ? plan.containerBackendId : plan.workerBackendId,
               exitCode: 1,
@@ -194,6 +193,9 @@ export function createMjolnir(options: CreateMjolnirOptions): Mjolnir {
           }
           throw error;
         }
+        if (created) await fallbacks.persist({ backend: result.backend, exitCode: result.exitCode });
+        const snap = fallbacks.snapshot();
+        return { ...result, runId: snap.runId, flagged: snap.flagged, fallbacks: snap.fallbacks, execIds: snap.execIds };
       });
     },
     getRun(runId) {

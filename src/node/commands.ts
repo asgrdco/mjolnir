@@ -1,6 +1,6 @@
 import { RpcTarget } from "cloudflare:workers";
 
-import { noteFallback, withFallbackStderr } from "../fallback-event.js";
+import { noteFallback, runIdFromEnv, withFallbackStderr } from "../fallback-event.js";
 import { bundleGraph, GraphFallback } from "./bundle.js";
 import { dispatchWorkerCli } from "./cli-handlers.js";
 import type { HostFs } from "./host-fs.js";
@@ -233,6 +233,7 @@ async function runNode(ctx: CommandCtx, deps: NodeDeps, launch: NodeLaunch): Pro
         handler: command,
         reason: `${error.reason}: ${error.message}`,
         detail: error.message,
+        runId: runIdFromEnv(ctx.env),
       });
       const result = await deps.env.MJOLNIR.exec(launch.fallbackCommand, {
         cwd: ctx.cwd,
@@ -356,6 +357,7 @@ async function runNpmScript(ctx: CommandCtx, deps: NodeDeps, event: string, forw
         handler: "npm-run",
         reason,
         detail: command,
+        runId: runIdFromEnv(ctx.env),
       });
       const result = await deps.env.MJOLNIR.exec(command, { cwd: ctx.cwd, env: childEnv, backend: "container" });
       return { ...result, stderr: withFallbackStderr(line, result.stderr) };
@@ -386,6 +388,7 @@ async function routeCommand(command: string, ctx: CommandCtx, deps: NodeDeps, en
         handler: "child_process",
         reason,
         detail: script,
+        runId: runIdFromEnv(ctx.env),
       });
       const result = await deps.env.MJOLNIR.exec(script, { cwd: ctx.cwd, env: nextEnv, backend: "container" });
       return { ...result, stderr: withFallbackStderr(line, result.stderr) };

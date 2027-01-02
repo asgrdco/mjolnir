@@ -2,7 +2,7 @@ import { RpcTarget } from "cloudflare:workers";
 
 import { createGhWasmCache, type GhWasmFetch } from "../gh/load.js";
 import { GH_WORKER_MAIN, ghWorkerModules } from "../gh/worker.js";
-import { fallbackLogLine, withFallbackStderr, type FallbackEventInput } from "../fallback-event.js";
+import { fallbackLogLine, runIdFromEnv, withFallbackStderr, type FallbackEventInput } from "../fallback-event.js";
 import { decideBackend } from "../routing.js";
 import type { MjolnirExecOptions, RouteDecision } from "../types.js";
 import { NODE_FS_HOST } from "./limits.js";
@@ -206,6 +206,7 @@ export class MjolnirRouter extends RpcTarget {
     const bridge = request.bridge as NodeBridge | undefined;
     if (bridge) this.sessions.set(token, bridge);
     let worker: WorkerStub | undefined;
+    let started = false;
     try {
       const wasm = await this.wasmCache.load(gh.wasmURL);
       const outbound = await workerLoopback();
@@ -227,6 +228,7 @@ export class MjolnirRouter extends RpcTarget {
           ? this.deps.loader.load(code)
           : undefined;
       if (!worker) throw new Error("Worker Loader is missing");
+      started = true;
       const response = await worker.getEntrypoint().fetch(
         new Request("https://mjolnir.local/gh", {
           method: "POST",
@@ -241,13 +243,15 @@ export class MjolnirRouter extends RpcTarget {
         }),
       );
       const text = await response.text();
-      const result = JSON.parse(text) as RunResult;
-      if (ghWasmFailed(result)) {
-        return this.fallbackGh(request, result.stderr.trim() || "gh.wasm worker failed");
-      }
-      return result;
+      return JSON.parse(text) as RunResult;
     } catch (error) {
-      return this.fallbackGh(request, error instanceof Error ? error.message : String(error));
+      const reason = error instanceof Error ? error.message : String(error);
+      if (!started) return this.fallbackGh(request, reason);
+      return {
+        exitCode: 1,
+        stdout: "",
+        stderr: `gh: ${reason}\n`,
+      };
     } finally {
       this.sessions.delete(token);
     }
@@ -259,12 +263,17 @@ export class MjolnirRouter extends RpcTarget {
   ): Promise<RunResult> {
     const command = ["gh", ...request.args].map(quoteSh).join(" ");
     const line = fallbackLogLine("gh", reason);
-    await this.deps.recordFallback?.({
-      command: "gh",
-      handler: "gh",
-      reason,
-      detail: command,
-    });
+    try {
+      await this.deps.recordFallback?.({
+        command: "gh",
+        handler: "gh",
+        reason,
+        detail: command,
+        runId: runIdFromEnv(request.env),
+      });
+    } catch (error) {
+      console.warn(`${line} (record failed: ${error instanceof Error ? error.message : error})`);
+    }
     if (!this.deps.recordFallback) console.warn(line);
     const result = await this.deps.exec(command, {
       cwd: request.cwd,
@@ -313,11 +322,6 @@ export class MjolnirRouter extends RpcTarget {
       worker?.[Symbol.dispose]?.();
     }
   }
-}
-
-function ghWasmFailed(result: RunResult): boolean {
-  if (result.exitCode === 0) return false;
-  return /gh\.wasm|Worker Loader|WebAssembly\.Module|Wasm code generation/i.test(result.stderr);
 }
 
 async function workerLoopback(): Promise<{ fetch(request: Request): Promise<Response> }> {
