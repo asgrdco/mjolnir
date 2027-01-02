@@ -1,5 +1,6 @@
 import { RpcTarget } from "cloudflare:workers";
 
+import { noteFallback, runIdFromEnv } from "../fallback-event.js";
 import { bundleGraph, GraphFallback } from "./bundle.js";
 import { dispatchWorkerCli } from "./cli-handlers.js";
 import type { HostFs } from "./host-fs.js";
@@ -56,6 +57,7 @@ export interface MjolnirNodeBinding {
     bridge?: unknown;
   }): Promise<{ stdout: string; stderr: string; exitCode: number }>;
   setManifest(manifest: MountManifest): Promise<void>;
+  recordFallback?(event: { command: string; handler: string; reason: string; detail?: string }): Promise<void> | void;
 }
 
 export interface NodeDeps {
@@ -225,6 +227,14 @@ async function runNode(ctx: CommandCtx, deps: NodeDeps, launch: NodeLaunch): Pro
     graph = await bundleGraph(reader, { filename: launch.filename, source: launch.source });
   } catch (error) {
     if (error instanceof GraphFallback && launch.fallbackCommand) {
+      const command = launch.argv[0] === "npx" ? "npx" : "node";
+      await noteFallback(deps.env.MJOLNIR, {
+        command,
+        handler: command,
+        reason: `${error.reason}: ${error.message}`,
+        detail: error.message,
+        runId: runIdFromEnv(ctx.env),
+      });
       return deps.env.MJOLNIR.exec(launch.fallbackCommand, {
         cwd: ctx.cwd,
         env: envRecord(ctx.env),
@@ -338,7 +348,18 @@ async function runNpmScript(ctx: CommandCtx, deps: NodeDeps, event: string, forw
       if (!ctx.exec) return fail("npm ERR! this shell cannot run a nested script\n");
       return ctx.exec(command, { cwd: ctx.cwd, env: childEnv });
     },
-    execContainer: (command, childEnv) => deps.env.MJOLNIR.exec(command, { cwd: ctx.cwd, env: childEnv, backend: "container" }),
+    execContainer: async (command, childEnv) => {
+      const decision = await deps.env.MJOLNIR.decide(command);
+      const reason = npmRunFallbackReason(decision);
+      await noteFallback(deps.env.MJOLNIR, {
+        command: `npm run ${event}`,
+        handler: "npm-run",
+        reason,
+        detail: command,
+        runId: runIdFromEnv(ctx.env),
+      });
+      return deps.env.MJOLNIR.exec(command, { cwd: ctx.cwd, env: childEnv, backend: "container" });
+    },
   });
   return { stdout: header + result.stdout, stderr: result.stderr, exitCode: result.exitCode };
 }
@@ -357,8 +378,35 @@ async function routeCommand(command: string, ctx: CommandCtx, deps: NodeDeps, en
       if (!ctx.exec) return fail("node: child_process cannot re-enter the shell\n");
       return ctx.exec(script, { cwd: ctx.cwd, env: nextEnv });
     },
-    execContainer: (script, nextEnv) => deps.env.MJOLNIR.exec(script, { cwd: ctx.cwd, env: nextEnv, backend: "container" }),
+    execContainer: async (script, nextEnv) => {
+      const decision = await deps.env.MJOLNIR.decide(script);
+      const reason = npmRunFallbackReason(decision);
+      await noteFallback(deps.env.MJOLNIR, {
+        command: script,
+        handler: "child_process",
+        reason,
+        detail: script,
+        runId: runIdFromEnv(ctx.env),
+      });
+      return deps.env.MJOLNIR.exec(script, { cwd: ctx.cwd, env: nextEnv, backend: "container" });
+    },
   });
+}
+
+function npmRunFallbackReason(decision: {
+  reason: "worker" | "unsupported-command" | "dynamic-command" | "parse-error";
+  unsupported: readonly string[];
+}): string {
+  if (decision.reason === "unsupported-command") {
+    return `unsupported-command: ${decision.unsupported.join(", ") || "unknown"}`;
+  }
+  if (decision.reason === "dynamic-command") {
+    return "dynamic-command: a command word or sourced script could not be resolved statically";
+  }
+  if (decision.reason === "parse-error") {
+    return "parse-error: just-bash could not parse the script";
+  }
+  return `routed to the container (${decision.reason})`;
 }
 
 async function execBin(ctx: CommandCtx, deps: NodeDeps, bin: BinScript, args: string[]): Promise<CommandResult> {

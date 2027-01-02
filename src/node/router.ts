@@ -2,10 +2,12 @@ import { RpcTarget } from "cloudflare:workers";
 
 import { createGhWasmCache, type GhWasmFetch } from "../gh/load.js";
 import { GH_WORKER_MAIN, ghWorkerModules } from "../gh/worker.js";
+import { fallbackLogLine, runIdFromEnv, type FallbackEventInput } from "../fallback-event.js";
 import { decideBackend } from "../routing.js";
 import type { MjolnirExecOptions, RouteDecision } from "../types.js";
 import { NODE_FS_HOST } from "./limits.js";
 import { saveManifest, type ManifestHolder, type ManifestStorage, type MountManifest } from "./manifest.js";
+import { quoteSh } from "./paths.js";
 import type { FsResponse } from "./promise-fs.js";
 import type { RunInput, RunResult } from "./runtime.js";
 import { runTscJob } from "./tsc-job.js";
@@ -41,6 +43,7 @@ export interface RouterDeps {
   workerBackendId: string;
   containerBackendId: string;
   exec(command: string, options: MjolnirExecOptions): Promise<{ stdout: string; stderr: string; exitCode: number }>;
+  recordFallback?(event: FallbackEventInput): Promise<unknown>;
   loader: DynamicLoader;
   holder: ManifestHolder;
   storage: ManifestStorage;
@@ -97,6 +100,10 @@ export class MjolnirRouter extends RpcTarget {
 
   exec(command: string, options: MjolnirExecOptions = {}) {
     return this.deps.exec(command, options);
+  }
+
+  recordFallback(event: FallbackEventInput) {
+    return this.deps.recordFallback?.(event);
   }
 
   async setManifest(manifest: MountManifest): Promise<void> {
@@ -193,16 +200,17 @@ export class MjolnirRouter extends RpcTarget {
   }): Promise<RunResult> {
     const gh = this.deps.gh;
     if (!gh) {
-      return { exitCode: 1, stdout: "", stderr: "gh: is disabled\n" };
+      return this.fallbackGh(request, "gh is disabled on the worker");
     }
     const token = crypto.randomUUID();
     const bridge = request.bridge as NodeBridge | undefined;
     if (bridge) this.sessions.set(token, bridge);
     let worker: WorkerStub | undefined;
+    let started = false;
     try {
+      const wasm = await this.wasmCache.load(gh.wasmURL);
       const outbound = await workerLoopback();
       const host = `https://${NODE_FS_HOST}/fs?id=${encodeURIComponent(this.deps.durableObjectId)}`;
-      const wasm = await this.wasmCache.load(gh.wasmURL);
       const modules: WorkerCode["modules"] = {
         ...ghWorkerModules(gh.wasmExecSource),
         "gh.wasm": { wasm: wasm.slice(0) },
@@ -220,6 +228,7 @@ export class MjolnirRouter extends RpcTarget {
           ? this.deps.loader.load(code)
           : undefined;
       if (!worker) throw new Error("Worker Loader is missing");
+      started = true;
       const response = await worker.getEntrypoint().fetch(
         new Request("https://mjolnir.local/gh", {
           method: "POST",
@@ -236,14 +245,41 @@ export class MjolnirRouter extends RpcTarget {
       const text = await response.text();
       return JSON.parse(text) as RunResult;
     } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      if (!started) return this.fallbackGh(request, reason);
       return {
         exitCode: 1,
         stdout: "",
-        stderr: `gh: ${error instanceof Error ? error.message : error}\n`,
+        stderr: `gh: ${reason}\n`,
       };
     } finally {
       this.sessions.delete(token);
     }
+  }
+
+  private async fallbackGh(
+    request: { args: string[]; cwd: string; env: Record<string, string> },
+    reason: string,
+  ): Promise<RunResult> {
+    const command = ["gh", ...request.args].map(quoteSh).join(" ");
+    const line = fallbackLogLine("gh", reason);
+    try {
+      await this.deps.recordFallback?.({
+        command: "gh",
+        handler: "gh",
+        reason,
+        detail: command,
+        runId: runIdFromEnv(request.env),
+      });
+    } catch (error) {
+      console.warn(`${line} (record failed: ${error instanceof Error ? error.message : error})`);
+    }
+    if (!this.deps.recordFallback) console.warn(line);
+    return this.deps.exec(command, {
+      cwd: request.cwd,
+      env: request.env,
+      backend: "container",
+    });
   }
 
   async runNode(request: { modules: Record<string, string>; input: RunInput; bridge?: unknown }): Promise<RunResult> {

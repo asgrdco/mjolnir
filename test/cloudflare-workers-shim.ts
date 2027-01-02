@@ -14,3 +14,12 @@ export class DurableObject {
     readonly env?: unknown,
   ) {}
 }
+
+/** Lets host-side router tests pass `workerLoopback` without a real Worker entry. */
+export const exports = {
+  default: {
+    async fetch() {
+      return new Response("ok");
+    },
+  },
+};
