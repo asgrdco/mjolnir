@@ -69,7 +69,9 @@ export async function preloadBiomeSnapshot(bridge: FsBridge, options: PreloadBio
     revStore: options.revStore,
   });
   const ignoreFiles = useIgnoreFile(config.configuration) ? await loadIgnoreFiles(bridge, cwd, resolved.targets) : [];
-  const targets = resolved.targets.filter((path) => hostAllowsPath(path, cwd, config.configuration, ignoreFiles));
+  const targets = resolved.targets.filter((path) =>
+    hostAllowsPath(path, cwd, config.path, config.configuration, ignoreFiles),
+  );
   const files: BiomeSnapshotFile[] = [];
   const loaded = new Set<string>();
   if (config.path) {
@@ -292,14 +294,18 @@ const PROTECTED_FILES = new Set([
 function hostAllowsPath(
   path: string,
   cwd: string,
+  configPath: string | null,
   configuration: Record<string, unknown>,
   ignoreFiles: BiomeSnapshotFile[],
 ): boolean {
   const name = path.slice(path.lastIndexOf("/") + 1);
   if (PROTECTED_FILES.has(name)) return false;
   const rel = path.startsWith("/workspace/") ? path.slice("/workspace/".length) : path.replace(/^\/+/, "");
-  const fromCwd = path === cwd ? "." : path.startsWith(`${cwd}/`) ? path.slice(cwd.length + 1) : rel;
-  if (!includesAllow(fromCwd, configuration) && !includesAllow(rel, configuration)) return false;
+  // Biome resolves files.includes relative to the directory of the loaded config,
+  // which may be a parent of cwd.
+  const configDir = configPath ? posix.dirname(configPath) : cwd;
+  const fromConfig = path === configDir ? "." : path.startsWith(`${configDir}/`) ? path.slice(configDir.length + 1) : rel;
+  if (!includesAllow(fromConfig, configuration)) return false;
   if (ignoreFiles.length && gitignored(rel, ignoreFiles)) return false;
   return true;
 }

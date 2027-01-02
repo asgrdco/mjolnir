@@ -480,6 +480,26 @@ describe("Biome 2.6.12 on the worker fs", () => {
     expect(result.loadedPaths).not.toContain("/workspace/dist/bundle.js");
   }, 30000);
 
+  it("matches files.includes relative to the config directory, not cwd", async () => {
+    const { bridge } = await workspaceWithBiome({
+      "/workspace/repo/biome.json": JSON.stringify({
+        files: { includes: ["packages/**/src/**"] },
+        formatter: { enabled: true },
+      }),
+      "/workspace/repo/packages/web/src/x.ts": "export const x = 1;\n",
+      "/workspace/repo/packages/web/other.ts": "export const other = 1;\n",
+    });
+    const snapshot = await preloadBiomeSnapshot(bridge, {
+      cwd: "/workspace/repo/packages/web",
+      args: ["check"],
+      globs: DEFAULT_BIOME_GLOBS,
+      changedOnly: false,
+    });
+    expect(snapshot.targets).toContain("/workspace/repo/packages/web/src/x.ts");
+    expect(snapshot.targets).not.toContain("/workspace/repo/packages/web/other.ts");
+    expect(snapshot.loadedPaths).toContain("/workspace/repo/packages/web/src/x.ts");
+  }, 30000);
+
   it("does not rewrite files excluded by files.includes", async () => {
     const { fs, result } = await runProject(["check", "--write", "."], {
       "/workspace/biome.json": JSON.stringify({
