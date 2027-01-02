@@ -288,6 +288,44 @@ describe("sync fs preflight", () => {
   });
 });
 
+describe("live fs range cache", () => {
+  it("rereads a file after an outside write changes its size or mtime", async () => {
+    const fs = new InMemoryFs({ "/workspace/big.log": "a".repeat(FS_MESSAGE_BYTES + 8) });
+    const live = createLiveFs({ fs, bucket: memoryBucket(), manifest: { version: 1, roots: [] } });
+    const first = await live.call("read", { path: "/workspace/big.log", offset: 0, length: 4 });
+    expect(Buffer.from(first.dataBase64 ?? "", "base64").toString()).toBe("aaaa");
+    await fs.writeFile("/workspace/big.log", "b".repeat(FS_MESSAGE_BYTES + 16));
+    const second = await live.call("read", { path: "/workspace/big.log", offset: 0, length: 4 });
+    expect(Buffer.from(second.dataBase64 ?? "", "base64").toString()).toBe("bbbb");
+    expect(second.size).toBe(FS_MESSAGE_BYTES + 16);
+  });
+
+  it("reuses ranged bytes while size and mtime stay the same", async () => {
+    const fs = new InMemoryFs({ "/workspace/big.log": "a".repeat(FS_MESSAGE_BYTES + 8) });
+    const live = createLiveFs({ fs, bucket: memoryBucket(), manifest: { version: 1, roots: [] } });
+    const first = await live.call("read", { path: "/workspace/big.log", offset: 0, length: 4 });
+    const second = await live.call("read", { path: "/workspace/big.log", offset: 4, length: 4 });
+    expect(Buffer.from(first.dataBase64 ?? "", "base64").toString()).toBe("aaaa");
+    expect(Buffer.from(second.dataBase64 ?? "", "base64").toString()).toBe("aaaa");
+    expect(second.size).toBe(FS_MESSAGE_BYTES + 8);
+  });
+
+  it("rereads a same-size file after an outside write changes mtime", async () => {
+    const original = "a".repeat(FS_MESSAGE_BYTES + 8);
+    const fs = new InMemoryFs({ "/workspace/big.log": original });
+    const live = createLiveFs({ fs, bucket: memoryBucket(), manifest: { version: 1, roots: [] } });
+    const before = await fs.stat("/workspace/big.log");
+    await live.call("read", { path: "/workspace/big.log", offset: 0, length: 4 });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await fs.writeFile("/workspace/big.log", "b".repeat(FS_MESSAGE_BYTES + 8));
+    const after = await fs.stat("/workspace/big.log");
+    expect(after.size).toBe(before.size);
+    expect(after.mtime.getTime()).not.toBe(before.mtime.getTime());
+    const second = await live.call("read", { path: "/workspace/big.log", offset: 0, length: 4 });
+    expect(Buffer.from(second.dataBase64 ?? "", "base64").toString()).toBe("bbbb");
+  });
+});
+
 describe("cli handler seam", () => {
   it("lets a registered handler answer before the generic graph walk", async () => {
     resetWorkerCliHandlers();

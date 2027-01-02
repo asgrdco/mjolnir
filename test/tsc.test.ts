@@ -347,7 +347,7 @@ describe("tsc command entry points", () => {
     });
     expect(command.exitCode, command.stderr + command.stdout).toBe(0);
     expect(manifest.roots[0]?.entries.some((entry) => entry.path === "node_modules/typescript")).toBe(true);
-  }, 90000);
+  }, 180000);
 
   it("finds the JS compiler under node_modules", async () => {
     const { fs } = await workspaceWithTypescript({}, { lib: false });

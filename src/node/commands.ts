@@ -48,6 +48,16 @@ export interface MjolnirNodeBinding {
     env: Record<string, string>;
     bridge?: unknown;
   }): Promise<{ stdout: string; stderr: string; exitCode: number }>;
+  runBiome?(request: {
+    wasmPath: string;
+    gluePath: string;
+    version: string;
+    args: string[];
+    cwd: string;
+    globs: readonly string[];
+    changedOnly: boolean;
+    bridge?: unknown;
+  }): Promise<{ stdout: string; stderr: string; exitCode: number; fallback?: boolean | string }>;
   runGh?(request: {
     args: string[];
     cwd: string;
@@ -64,6 +74,7 @@ export interface NodeDeps {
   runnerSource: string;
   fetch?: FetchLike;
   workerCommands: ReadonlySet<string>;
+  biome?: false | { enabled?: boolean; globs?: string[]; changedOnly?: boolean };
 }
 
 const NPM_HELP = `usage: npm ci

@@ -102,10 +102,27 @@ export interface CommandCustomization {
     jq?: ShellModuleGroup | false;
     python?: ShellModuleGroup | false;
     gh?: ShellModuleGroup | false;
-    /** `false` drops `npm`, `npx`, `node`, and `tsc` together. */
+    /** `false` drops `npm`, `npx`, `node`, `tsc`, and `biome` together. */
     node?: ShellModuleGroup | false;
   };
 }
+
+/** Worker-side Biome options, or `false` to leave `biome` on the container. */
+export type BiomeOptions =
+  | false
+  | {
+      /** Glob patterns used to detect Biome input files. */
+      globs?: string[];
+      /**
+       * When true (the default), `format` / `lint` / `check` with no paths
+       * run only on matching files whose workspace `rev` is newer than the
+       * last Biome cursor. Setup records that cursor on an empty workspace.
+       * A missing cursor still falls back to every matching file.
+       * `biome ci` still scans every matching file.
+       * Pass `.` or explicit paths to ignore the cursor.
+       */
+      changedOnly?: boolean;
+    };
 
 /** Where to fetch the `gh` wasm build, or `false` to leave `gh` off the worker. */
 export type GhOptions =
@@ -213,6 +230,14 @@ export interface CreateMjolnirOptions {
    * `packages` is set. `false` sends those commands to the container.
    */
   node?: false | { registry?: string };
+  /**
+   * Worker-side Biome. Enabled with `node`. `false` leaves `biome` on the
+   * container. `globs` selects which workspace files count as Biome inputs.
+   * `changedOnly` (default true) runs path-less commands on matching files
+   * whose Durable Object `vfs_nodes.rev` is newer than the stored cursor.
+   * Setup records that cursor before the first files are written.
+   */
+  biome?: false | { globs?: string[]; changedOnly?: boolean };
   commands?: CommandCustomization;
   /**
    * Extra `WorkerShellBackend` options. `loader`, `workspace`, `ctx`,

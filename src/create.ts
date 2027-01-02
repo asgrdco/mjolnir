@@ -11,6 +11,7 @@ import pythonModules from "@cloudflare/computer/shell/python";
 import { assembleMjolnir } from "./assemble.js";
 import { bashTools, createBashTool } from "./bash-tool.js";
 import { ContainerKeeper } from "./container-keeper.js";
+import { seedBiomeCursor, vfsFromWorkspace } from "./node/biome-changed.js";
 import { MjolnirRouter } from "./node/router.js";
 import { decideBackend } from "./routing.js";
 import { runRoutedCommand, type RoutedExec } from "./run.js";
@@ -85,6 +86,7 @@ export function createMjolnir(options: CreateMjolnirOptions): Mjolnir {
         storage: options.storage,
         egress: plan.shell.egress as ConstructorParameters<typeof MjolnirRouter>[0]["egress"],
         durableObjectId: options.host.id,
+        getWorkspace: options.getWorkspace,
         gh:
           plan.gh.enabled && plan.gh.wasmURL
             ? { wasmURL: plan.gh.wasmURL, wasmExecSource: plan.gh.wasmExecSource }
@@ -118,9 +120,12 @@ export function createMjolnir(options: CreateMjolnirOptions): Mjolnir {
     activity: options.containerActivity ?? activityFrom(options),
     storage: options.storage,
   });
+  const biomeEnabled = plan.node.enabled && options.biome !== false;
   const runtime: RoutedExec = {
     async exec(command, execOptions) {
-      const workspace = (await options.getWorkspace()) as {
+      const workspace = await options.getWorkspace();
+      if (biomeEnabled) await seedWorkspaceBiomeCursor(workspace, options.storage);
+      const runtimeWorkspace = workspace as {
         runtime: {
           exec(
             command: string,
@@ -128,7 +133,7 @@ export function createMjolnir(options: CreateMjolnirOptions): Mjolnir {
           ): Promise<{ result(): Promise<{ stdout: string; stderr: string; exitCode: number }> }>;
         };
       };
-      const result = await (await workspace.runtime.exec(command, execOptions)).result();
+      const result = await (await runtimeWorkspace.runtime.exec(command, execOptions)).result();
       return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
     },
   };
@@ -230,4 +235,17 @@ function activityFrom(options: CreateMjolnirOptions): ContainerActivity {
 async function workspaceContainer(options: CreateMjolnirOptions): Promise<ContainerApiLike> {
   const holder: ContainerHostLike = await options.container();
   return holder.getWorkspaceContainer();
+}
+
+async function seedWorkspaceBiomeCursor(
+  workspace: unknown,
+  storage: CreateMjolnirOptions["storage"],
+): Promise<void> {
+  const vfs = vfsFromWorkspace(workspace);
+  if (!vfs) return;
+  try {
+    await seedBiomeCursor(vfs, storage);
+  } catch {
+    // A missing cursor still falls back to a matching-file scan on first Biome.
+  }
 }
