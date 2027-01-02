@@ -50,6 +50,9 @@ export interface MjolnirPlan {
     registry: string;
     holder: ManifestHolder;
   };
+  astro: {
+    enabled: boolean;
+  };
   gh: {
     enabled: boolean;
     wasmURL?: string;
@@ -93,6 +96,7 @@ export function assembleMjolnir(options: CreateMjolnirOptions, modules: DefaultS
   const gh = readGh(options.gh);
   const ghEnabled = features.gh && gh.enabled;
   const nodeEnabled = features.node && options.node !== false;
+  const astroEnabled = nodeEnabled && options.astro !== false && !(options.commands?.remove ?? []).includes("astro");
   if (nodeEnabled && !options.packages) throw new Error(NODE_PACKAGES_ERROR);
   const registry = options.node ? (options.node.registry ?? defaultRegistry()) : defaultRegistry();
   const holder = createManifestHolder();
@@ -100,6 +104,7 @@ export function assembleMjolnir(options: CreateMjolnirOptions, modules: DefaultS
     ...(options.commands?.remove ?? []),
     ...(ghEnabled ? [] : ["gh"]),
     ...(nodeEnabled ? [] : ["npm", "npx", "node"]),
+    ...(astroEnabled ? [] : ["astro"]),
   ];
   const workerCommands = buildWorkerCommands({ ...options.commands, remove: removed });
   const override = options.commands?.override ?? {};
@@ -185,6 +190,7 @@ export function assembleMjolnir(options: CreateMjolnirOptions, modules: DefaultS
       },
     },
     node: { enabled: nodeEnabled, registry, holder },
+    astro: { enabled: astroEnabled },
     gh: {
       enabled: ghEnabled && !(typeof override.gh === "object" && override.gh !== null),
       wasmURL: gh.wasmURL,

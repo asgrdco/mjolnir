@@ -1,0 +1,41 @@
+{
+  "formatVersion": 1,
+  "groups": {
+    "scheme": {
+      "name": "Color scheme",
+      "description": "The colors of a section.",
+      "presets": {
+        "default": {
+          "name": "Default",
+          "tokens": {}
+        },
+        "inverted": {
+          "name": "Inverted",
+          "description": "Light text on a dark background.",
+          "tokens": {
+            "color.surface": "{color.neutral.900}",
+            "color.text": "{color.neutral.50}"
+          }
+        }
+      }
+    },
+    "buttonStyle": {
+      "name": "Button style",
+      "presets": {
+        "pill": {
+          "name": "Pill",
+          "tokens": {}
+        },
+        "square": {
+          "name": "Square",
+          "tokens": {
+            "radius.button": {
+              "value": 2,
+              "unit": "px"
+            }
+          }
+        }
+      }
+    }
+  }
+}

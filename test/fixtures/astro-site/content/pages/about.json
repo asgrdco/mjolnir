@@ -1,0 +1,8 @@
+{
+  "formatVersion": 1,
+  "name": "About page",
+  "tokens": {
+    "title": { "type": "text", "name": "Title", "value": "About the bakery" },
+    "body": { "type": "richText", "name": "Body", "value": "We mill **local grain**." }
+  }
+}

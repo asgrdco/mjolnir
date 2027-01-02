@@ -8,6 +8,7 @@ import { NODE_FS_HOST } from "./limits.js";
 import { saveManifest, type ManifestHolder, type ManifestStorage, type MountManifest } from "./manifest.js";
 import type { FsResponse } from "./promise-fs.js";
 import type { RunInput, RunResult } from "./runtime.js";
+import { runAstroJob } from "./astro-job.js";
 import { runTscJob } from "./tsc-job.js";
 import { buildTscLauncher } from "./tsc-launcher.js";
 import { wrapCompilerModule, type TscRunInput, type TscRunResult } from "./tsc-runtime.js";
@@ -61,7 +62,7 @@ interface NodeBridge {
 
 /**
  * Host half of `node` / `npm` / `gh`. The shell worker calls these methods.
- * `runNode`, `runTsc`, and `runGh` load work on the durable object's Worker
+ * `runNode`, `runTsc`, `runAstro`, and `runGh` load work on the durable object's Worker
  * Loader, so the shell does not need a nested loader binding.
  */
 export class MjolnirRouter extends RpcTarget {
@@ -240,6 +241,69 @@ export class MjolnirRouter extends RpcTarget {
         exitCode: 1,
         stdout: "",
         stderr: `gh: ${error instanceof Error ? error.message : error}\n`,
+      };
+    } finally {
+      this.sessions.delete(token);
+    }
+  }
+
+  async runAstro(request: {
+    root: string;
+    args: string[];
+    cwd: string;
+    env: Record<string, string>;
+    bridge?: unknown;
+  }): Promise<RunResult & { fallback?: string }> {
+    const token = crypto.randomUUID();
+    const bridge = request.bridge as NodeBridge | undefined;
+    if (!bridge) {
+      return { exitCode: 1, stdout: "", stderr: "astro: filesystem bridge is missing\n" };
+    }
+    this.sessions.set(token, bridge);
+    try {
+      const outbound = await workerLoopback();
+      const host = `https://${NODE_FS_HOST}/fs?id=${encodeURIComponent(this.deps.durableObjectId)}`;
+      const result = await runAstroJob(bridge, { root: request.root, args: request.args }, async (launch) => {
+        let worker: WorkerStub | undefined;
+        try {
+          const modules: WorkerCode["modules"] = {};
+          for (const [name, mod] of Object.entries(launch.modules)) {
+            if (mod.wasm) modules[name] = { wasm: mod.wasm };
+            else modules[name] = { js: mod.js ?? "" };
+          }
+          const code: WorkerCode = {
+            compatibilityDate: launch.compatibilityDate ?? "2026-06-17",
+            compatibilityFlags: ["nodejs_compat"],
+            mainModule: launch.mainModule,
+            modules,
+            globalOutbound: outbound,
+          };
+          worker = this.deps.loader.load
+            ? this.deps.loader.load(code)
+            : this.deps.loader.get(`mjolnir-astro-${token}-${launch.id}-${crypto.randomUUID()}`, () => code);
+          const response = await worker.getEntrypoint().fetch(
+            new Request("https://mjolnir.local/astro", {
+              method: "POST",
+              body: JSON.stringify({ ...(launch.body as object), token, host }),
+            }),
+          );
+          const text = await response.text();
+          try {
+            return JSON.parse(text) as unknown;
+          } catch {
+            return { error: text || `astro worker returned ${response.status}` };
+          }
+        } finally {
+          worker?.[Symbol.dispose]?.();
+        }
+      });
+      return result;
+    } catch (error) {
+      return {
+        exitCode: 0,
+        stdout: "",
+        stderr: "",
+        fallback: `astro worker failed: ${error instanceof Error ? error.message : error}`,
       };
     } finally {
       this.sessions.delete(token);

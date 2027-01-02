@@ -1,0 +1,22 @@
+---
+import { content } from "asgard:content";
+import { RichText, Text } from "@asgrd/site/components";
+import Note from "../components/Note.astro";
+const about = content("pages/about");
+---
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>{about.title.value}</title>
+  </head>
+  <body>
+    <h1><Text token={about.title} /></h1>
+    <RichText token={about.body} />
+    <Note>About this bakery.</Note>
+    <p><a href="/">Home</a></p>
+  </body>
+</html>
+<style>
+  body { margin: 0; font-family: var(--font-body); color: var(--color-text); background: var(--color-surface); }
+  h1 { font-family: var(--font-heading); }
+</style>

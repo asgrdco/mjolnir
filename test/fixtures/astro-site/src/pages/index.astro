@@ -1,0 +1,82 @@
+---
+import { content } from "asgard:content";
+import {
+  Image,
+  Link,
+  presetAttrs,
+  RichText,
+  Text,
+} from "@asgrd/site/components";
+
+const home = content("pages/home");
+
+// The generated types know every token: a misspelled key doesn't compile.
+// @ts-expect-error
+home.hero.titel;
+---
+
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{home.hero.title.value}</title>
+  </head>
+  <body>
+    <section class="hero" {...presetAttrs(home.hero.scheme)}>
+      <h1><Text token={home.hero.title} /></h1>
+      <RichText token={home.hero.body} />
+      <Image token={home.hero.image} width={600} />
+      <Link
+        token={home.hero.cta}
+        class="button"
+        {...presetAttrs(home.hero.ctaStyle)}
+      />
+    </section>
+    <ul class="features">
+      {
+        home.features.items.map(feature => (
+          <li>
+            <h2>
+              <Text token={feature.title} />
+            </h2>
+            <p>
+              <RichText token={feature.body} inline />
+            </p>
+          </li>
+        ))
+      }
+    </ul>
+  </body>
+</html>
+
+<style>
+  /* Only design tokens here, so the CMS's token and preset edits reach it. */
+  body {
+    margin: 0;
+    font-family: var(--font-body);
+    color: var(--color-text);
+    background: var(--color-surface);
+  }
+  section,
+  .features {
+    padding: var(--space-section) var(--space-gutter);
+    color: var(--color-text);
+    background: var(--color-surface);
+  }
+  h1,
+  h2 {
+    font-family: var(--font-heading);
+  }
+  img {
+    max-width: 100%;
+    height: auto;
+  }
+  .button {
+    display: inline-block;
+    padding: 0.75em 1.5em;
+    border-radius: var(--radius-button);
+    color: var(--color-neutral-50);
+    background: var(--color-accent);
+    text-decoration: none;
+  }
+</style>
