@@ -1,5 +1,6 @@
 import { RpcTarget } from "cloudflare:workers";
 
+import { noteFallback, withFallbackStderr } from "../fallback-event.js";
 import type { WorkerCliHandler } from "./cli-handlers.js";
 import { registerWorkerCli } from "./cli-handlers.js";
 import type { CommandCtx, CommandResult, NodeDeps } from "./commands.js";
@@ -37,24 +38,33 @@ export async function tscCommand(
   deps: NodeDeps,
   scriptPath?: string,
 ): Promise<CommandResult> {
-  const fallback = async () =>
-    deps.env.MJOLNIR.exec(["tsc", ...args].map(quoteSh).join(" "), {
+  const fallback = async (reason: string) => {
+    const line = await noteFallback(deps.env.MJOLNIR, {
+      command: "tsc",
+      handler: "tsc",
+      reason,
+      detail: args.join(" "),
+    });
+    const result = await deps.env.MJOLNIR.exec(["tsc", ...args].map(quoteSh).join(" "), {
       cwd: ctx.cwd,
       env: envRecord(ctx.env),
       backend: "container",
     });
+    return { ...result, stderr: withFallbackStderr(line, result.stderr) };
+  };
 
   const unsupported = unsupportedTscReason(args);
-  if (unsupported) return fallback();
+  if (unsupported) return fallback(`unsupported flag ${unsupported}`);
 
   const manifest = await findManifest(ctx.fs, ctx.cwd);
   const reader = createReader(ctx.fs, deps.env.PACKAGES, manifest);
   const compilerPath = await findJsCompiler(reader, ctx.cwd, scriptPath);
-  if (!compilerPath) return fallback();
+  if (!compilerPath) return fallback("no JavaScript compiler (_tsc.js); TypeScript 7+ native binaries cannot run on the worker");
 
-  if (await projectNeedsFallback(reader, ctx.cwd, args)) return fallback();
+  const projectFallback = await projectNeedsFallback(reader, ctx.cwd, args);
+  if (projectFallback) return fallback(projectFallback);
 
-  if (!deps.env.MJOLNIR.runTsc) return fallback();
+  if (!deps.env.MJOLNIR.runTsc) return fallback("worker tsc runner is unavailable");
 
   const live = createLiveFs({
     fs: ctx.fs,
@@ -133,23 +143,25 @@ async function projectNeedsFallback(
   reader: { read(path: string): Promise<Uint8Array | null> },
   cwd: string,
   args: readonly string[],
-): Promise<boolean> {
+): Promise<string | null> {
   const config = configPath(cwd, args);
-  if (!config) return false;
+  if (!config) return null;
   const bytes = await reader.read(config);
-  if (!bytes) return false;
+  if (!bytes) return null;
   try {
     const text = new TextDecoder().decode(bytes);
     const json = JSON.parse(stripJsonc(text)) as {
       watchOptions?: unknown;
       compilerOptions?: { plugins?: unknown };
     };
-    if (json.watchOptions) return true;
-    if (Array.isArray(json.compilerOptions?.plugins) && json.compilerOptions.plugins.length > 0) return true;
+    if (json.watchOptions) return `${config} sets watchOptions`;
+    if (Array.isArray(json.compilerOptions?.plugins) && json.compilerOptions.plugins.length > 0) {
+      return `${config} sets compilerOptions.plugins`;
+    }
   } catch {
-    return false;
+    return null;
   }
-  return false;
+  return null;
 }
 
 function configPath(cwd: string, args: readonly string[]): string | null {

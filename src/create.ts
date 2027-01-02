@@ -11,6 +11,8 @@ import pythonModules from "@cloudflare/computer/shell/python";
 import { assembleMjolnir } from "./assemble.js";
 import { bashTools, createBashTool } from "./bash-tool.js";
 import { ContainerKeeper } from "./container-keeper.js";
+import { FallbackRecorder } from "./fallback.js";
+import type { StoredRun } from "./fallback-event.js";
 import { MjolnirRouter } from "./node/router.js";
 import { decideBackend } from "./routing.js";
 import { runRoutedCommand, type RoutedExec } from "./run.js";
@@ -38,6 +40,10 @@ export interface Mjolnir {
   readonly workerCommands: ReadonlySet<string>;
   decide(command: string): RouteDecision;
   exec(command: string, options?: MjolnirExecOptions): Promise<MjolnirExecResult>;
+  /** Load one stored run by the `runId` returned from `exec`. */
+  getRun(runId: string): Promise<StoredRun | null>;
+  /** Flagged runs, oldest first. Each entry is the stored run record. */
+  listFlaggedRuns(): Promise<StoredRun[]>;
   /** One AI SDK `bash` tool. Use as `tools: { bash: mjolnir.bashTool() }`. */
   bashTool(options?: BashToolOptions): ReturnType<typeof createBashTool>;
   /** `tools` value for `generateText` / `streamText`. */
@@ -73,6 +79,11 @@ export function createMjolnir(options: CreateMjolnirOptions): Mjolnir {
       throw new Error("mjolnir router is not ready");
     },
   };
+  const fallbacks = new FallbackRecorder({
+    storage: options.storage,
+    now: options.now,
+    onFallback: options.onFallback,
+  });
   const routerNeeded = plan.node.enabled || plan.gh.enabled;
   const nodeRouter = routerNeeded
     ? new MjolnirRouter({
@@ -80,6 +91,7 @@ export function createMjolnir(options: CreateMjolnirOptions): Mjolnir {
         workerBackendId: plan.workerBackendId,
         containerBackendId: plan.containerBackendId,
         exec: (command, options) => calls.exec(command, options),
+        recordFallback: (event) => fallbacks.record(event),
         loader: options.loader as ConstructorParameters<typeof MjolnirRouter>[0]["loader"],
         holder: plan.node.holder,
         storage: options.storage,
@@ -125,11 +137,15 @@ export function createMjolnir(options: CreateMjolnirOptions): Mjolnir {
           exec(
             command: string,
             options: object,
-          ): Promise<{ result(): Promise<{ stdout: string; stderr: string; exitCode: number }> }>;
+          ): Promise<{
+            id?: string;
+            result(): Promise<{ stdout: string; stderr: string; exitCode: number }>;
+          }>;
         };
       };
-      const result = await (await workspace.runtime.exec(command, execOptions)).result();
-      return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
+      const handle = await workspace.runtime.exec(command, execOptions);
+      const result = await handle.result();
+      return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode, execId: handle.id };
     },
   };
 
@@ -149,16 +165,42 @@ export function createMjolnir(options: CreateMjolnirOptions): Mjolnir {
       });
     },
     exec(command, execOptions) {
-      return runRoutedCommand({
-        command,
-        execOptions,
-        workerCommands: plan.workerCommands,
-        workerBackendId: plan.workerBackendId,
-        containerBackendId: plan.containerBackendId,
-        env: plan.env,
-        keeper,
-        runtime,
+      const nested = fallbacks.isNested();
+      return fallbacks.run(command, async () => {
+        try {
+          const result = await runRoutedCommand({
+            command,
+            execOptions,
+            workerCommands: plan.workerCommands,
+            workerBackendId: plan.workerBackendId,
+            containerBackendId: plan.containerBackendId,
+            env: plan.env,
+            keeper,
+            runtime,
+            nested,
+            recordFallback: (event) => fallbacks.record(event),
+            noteExecId: (execId) => fallbacks.noteExecId(execId),
+            snapshot: () => fallbacks.snapshot(),
+          });
+          if (!nested) await fallbacks.persist({ backend: result.backend, exitCode: result.exitCode });
+          const snap = fallbacks.snapshot();
+          return { ...result, runId: snap.runId, flagged: snap.flagged, fallbacks: snap.fallbacks, execIds: snap.execIds };
+        } catch (error) {
+          if (!nested) {
+            await fallbacks.persist({
+              backend: execOptions?.backend === "container" ? plan.containerBackendId : plan.workerBackendId,
+              exitCode: 1,
+            });
+          }
+          throw error;
+        }
       });
+    },
+    getRun(runId) {
+      return fallbacks.getRun(runId);
+    },
+    listFlaggedRuns() {
+      return fallbacks.listFlaggedRuns();
     },
     bashTool(toolOptions) {
       return createBashTool(this, toolOptions);

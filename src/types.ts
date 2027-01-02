@@ -1,5 +1,6 @@
 import type { WorkspaceEgressPolicy } from "@cloudflare/computer/backends/worker-shell";
 
+import type { FallbackEvent, StoredRun } from "./fallback-event.js";
 import type { PackageBucket } from "./node/r2.js";
 
 /**
@@ -154,6 +155,14 @@ export interface MjolnirExecResult {
    * launch one (none was running, or the idle window had elapsed).
    */
   container?: "reuse" | "start";
+  /** Id of this `mjolnir.exec`. Use it with `getRun` / `listFlaggedRuns`. */
+  runId: string;
+  /** True when this run handed any work to the container after a worker attempt, or the router sent the script there. */
+  flagged: boolean;
+  /** Fallback events recorded during this run, in order. Empty when the run stayed on the worker. */
+  fallbacks: FallbackEvent[];
+  /** `@cloudflare/computer` runtime exec ids observed during this run. */
+  execIds: string[];
 }
 
 export type ContainerAlarmOutcome = "destroyed" | "rescheduled" | "busy" | "idle";
@@ -242,7 +251,14 @@ export interface CreateMjolnirOptions {
   now?: () => number;
   /** Replaces the default container status / timeout / destroy hooks. */
   containerActivity?: ContainerActivity;
+  /**
+   * Called for every fallback event, after it is logged and attached to
+   * the current run. Use this to alert or copy the event elsewhere.
+   */
+  onFallback?: (event: FallbackEvent) => void | Promise<void>;
 }
+
+export type { FallbackEvent, StoredRun };
 
 /** Subset of `ContainerBackend` options callers may forward. */
 export interface ContainerBackendPassthrough {

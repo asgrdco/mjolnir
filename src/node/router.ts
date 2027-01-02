@@ -2,10 +2,12 @@ import { RpcTarget } from "cloudflare:workers";
 
 import { createGhWasmCache, type GhWasmFetch } from "../gh/load.js";
 import { GH_WORKER_MAIN, ghWorkerModules } from "../gh/worker.js";
+import { fallbackLogLine, withFallbackStderr, type FallbackEventInput } from "../fallback-event.js";
 import { decideBackend } from "../routing.js";
 import type { MjolnirExecOptions, RouteDecision } from "../types.js";
 import { NODE_FS_HOST } from "./limits.js";
 import { saveManifest, type ManifestHolder, type ManifestStorage, type MountManifest } from "./manifest.js";
+import { quoteSh } from "./paths.js";
 import type { FsResponse } from "./promise-fs.js";
 import type { RunInput, RunResult } from "./runtime.js";
 import { runTscJob } from "./tsc-job.js";
@@ -41,6 +43,7 @@ export interface RouterDeps {
   workerBackendId: string;
   containerBackendId: string;
   exec(command: string, options: MjolnirExecOptions): Promise<{ stdout: string; stderr: string; exitCode: number }>;
+  recordFallback?(event: FallbackEventInput): Promise<unknown>;
   loader: DynamicLoader;
   holder: ManifestHolder;
   storage: ManifestStorage;
@@ -97,6 +100,10 @@ export class MjolnirRouter extends RpcTarget {
 
   exec(command: string, options: MjolnirExecOptions = {}) {
     return this.deps.exec(command, options);
+  }
+
+  recordFallback(event: FallbackEventInput) {
+    return this.deps.recordFallback?.(event);
   }
 
   async setManifest(manifest: MountManifest): Promise<void> {
@@ -193,16 +200,16 @@ export class MjolnirRouter extends RpcTarget {
   }): Promise<RunResult> {
     const gh = this.deps.gh;
     if (!gh) {
-      return { exitCode: 1, stdout: "", stderr: "gh: is disabled\n" };
+      return this.fallbackGh(request, "gh is disabled on the worker");
     }
     const token = crypto.randomUUID();
     const bridge = request.bridge as NodeBridge | undefined;
     if (bridge) this.sessions.set(token, bridge);
     let worker: WorkerStub | undefined;
     try {
+      const wasm = await this.wasmCache.load(gh.wasmURL);
       const outbound = await workerLoopback();
       const host = `https://${NODE_FS_HOST}/fs?id=${encodeURIComponent(this.deps.durableObjectId)}`;
-      const wasm = await this.wasmCache.load(gh.wasmURL);
       const modules: WorkerCode["modules"] = {
         ...ghWorkerModules(gh.wasmExecSource),
         "gh.wasm": { wasm: wasm.slice(0) },
@@ -234,16 +241,37 @@ export class MjolnirRouter extends RpcTarget {
         }),
       );
       const text = await response.text();
-      return JSON.parse(text) as RunResult;
+      const result = JSON.parse(text) as RunResult;
+      if (ghWasmFailed(result)) {
+        return this.fallbackGh(request, result.stderr.trim() || "gh.wasm worker failed");
+      }
+      return result;
     } catch (error) {
-      return {
-        exitCode: 1,
-        stdout: "",
-        stderr: `gh: ${error instanceof Error ? error.message : error}\n`,
-      };
+      return this.fallbackGh(request, error instanceof Error ? error.message : String(error));
     } finally {
       this.sessions.delete(token);
     }
+  }
+
+  private async fallbackGh(
+    request: { args: string[]; cwd: string; env: Record<string, string> },
+    reason: string,
+  ): Promise<RunResult> {
+    const command = ["gh", ...request.args].map(quoteSh).join(" ");
+    const line = fallbackLogLine("gh", reason);
+    await this.deps.recordFallback?.({
+      command: "gh",
+      handler: "gh",
+      reason,
+      detail: command,
+    });
+    if (!this.deps.recordFallback) console.warn(line);
+    const result = await this.deps.exec(command, {
+      cwd: request.cwd,
+      env: request.env,
+      backend: "container",
+    });
+    return { stdout: result.stdout, stderr: withFallbackStderr(line, result.stderr), exitCode: result.exitCode };
   }
 
   async runNode(request: { modules: Record<string, string>; input: RunInput; bridge?: unknown }): Promise<RunResult> {
@@ -285,6 +313,11 @@ export class MjolnirRouter extends RpcTarget {
       worker?.[Symbol.dispose]?.();
     }
   }
+}
+
+function ghWasmFailed(result: RunResult): boolean {
+  if (result.exitCode === 0) return false;
+  return /gh\.wasm|Worker Loader|WebAssembly\.Module|Wasm code generation/i.test(result.stderr);
 }
 
 async function workerLoopback(): Promise<{ fetch(request: Request): Promise<Response> }> {

@@ -70,14 +70,15 @@ The worked example, including the `WorkspaceOptions` cast `withWorkspace` wants,
 
 ```ts
 const result = await mjolnir.exec("jq . package.json");
-// { stdout, stderr, exitCode, backend: "worker-shell", decision }
+// { stdout, stderr, exitCode, backend: "worker-shell", decision, runId, flagged: false, fallbacks: [] }
 
 const built = await mjolnir.exec("npm test");
 // backend: "worker-shell" — npm run stays on the worker and may still
 // hand the script body to the container if the script needs it
+// flagged: true when that handoff happens
 
 const native = await mjolnir.exec("make test");
-// backend: "container-shell", container: "start" | "reuse"
+// backend: "container-shell", container: "start" | "reuse", flagged: true
 ```
 
 `exec` always passes `encoding: "utf8"`. For bytes, mounts, or another backend, use `mjolnir.workspaceOptions` with `withWorkspace` and call `workspace.runtime` yourself.
@@ -87,7 +88,9 @@ const native = await mjolnir.exec("make test");
 | Export | Role |
 | --- | --- |
 | `createMjolnir(options)` | Builds the shell, the container backend, and the workspace options. |
-| `mjolnir.exec(command, options?)` | Runs a script on the worker or the container. |
+| `mjolnir.exec(command, options?)` | Runs a script on the worker or the container. The result includes `runId`, `flagged`, and `fallbacks`. |
+| `mjolnir.getRun(runId)` | The stored run record, or `null`. |
+| `mjolnir.listFlaggedRuns()` | Flagged runs, oldest first. |
 | `mjolnir.decide(command)` | The routing decision, without running anything. |
 | `mjolnir.bashTool()` / `mjolnir.bashTools()` | Vercel AI SDK bash tool. |
 | `mjolnir.handleFetch(request)` | Container dial-back (`/api` websocket). |
@@ -117,6 +120,7 @@ const native = await mjolnir.exec("make test");
 | `containerIdleTimeoutMs` | `300_000` | Idle time after the last container command. |
 | `containerActivity` | status, `setInactivityTimeout`, `ctx.container.destroy()` | Pass this when the container lives on another durable object. |
 | `now` | `Date.now` | Clock for the idle deadline. |
+| `onFallback` | | Called for every fallback event after it is logged and attached to the current run. |
 
 There is no published default URL for `gh.wasm`. You build it and host it (next section).
 
@@ -239,12 +243,13 @@ Bare `tsc`, `npx tsc`, `npx tsc6`, and `npm run` scripts whose first word is `ts
 
 The generic `node` path cannot run `tsc`: the compiler uses synchronous `fs`, and Dynamic Workers reject `eval` and `new Function`. The worker loads `_tsc.js` as its own module (about 6.2 MiB) with an in-memory `fs`. The host preloads workspace files, TypeScript `lib.*.d.ts`, and `node_modules` listings plus `package.json` / `.d.ts` files. Those listings come from the R2 package `meta.json`, so `typescript/lib`, `@types/*`, and dependency files are visible even though `npm ci` never copies package bytes into the workspace. If the compiler stats or reads a path that was not loaded, the host fetches it when it exists and re-runs, up to three rounds. Outputs (`.js`, `.d.ts`, `.map`, `.tsbuildinfo`, `tsconfig.json` from `--init`) are written back afterwards. `/workspace/node_modules` stays read-only; a write there fails with `EROFS`.
 
-These modes fall back to the container instead of failing:
+These modes fall back to the container instead of failing. Each one records a fallback event with that reason:
 
 - `--watch` / `-w`, `--watchFile`, `--watchDirectory`
 - `--generateTrace`, `--generateCpuProfile`
 - `tsconfig` `watchOptions` or `compilerOptions.plugins`
 - no JavaScript `_tsc.js` (compiler missing, or TypeScript 7+)
+- the worker tsc runner is unavailable
 
 `--version`, `--noEmit`, `-p`, emit, `incremental`, `extends`, NodeNext resolution, `-b`, `--showConfig`, `--listFilesOnly`, `--init`, and non-zero exit codes on type errors stay on the worker.
 
@@ -308,6 +313,52 @@ await streamText({ model, prompt, tools: { bash: mjolnir.bashTool() } });
 `createBashTool({ exec })` is the same tool when the executor is not a mjolnir instance. `bashTool()` only runs `exec`; it does not add `readFile` / `writeFile`. Those are separate `@cloudflare/computer` tools (`createAITools`) if you want them beside `bash`.
 
 ## Container fallback
+
+Every Worker-to-container handoff is a structured event. Nothing falls back silently.
+
+### Event shape
+
+```ts
+{
+  type: "mjolnir.fallback",
+  runId: string,          // mjolnir.exec id
+  command: string,        // command or script that fell back
+  handler: string,        // router | exec | tsc | node | npx | npm-run | child_process | gh
+  reason: string,         // human-readable cause
+  detail?: string,        // flag, file, specifier, or nested script
+  at: number,             // epoch ms
+}
+```
+
+Each event:
+
+1. Writes `mjolnir: <command> falling back to the container: <reason>` with `console.warn`.
+2. Prefixes that same line on the command stderr when a worker handler handed the command off (`tsc`, `node`, `npx`, `npm run`, `child_process`, `gh`).
+3. Calls `onFallback` if you passed one.
+4. Attaches to the current `mjolnir.exec` and sets `flagged: true` on the result.
+
+`@cloudflare/computer` records each backend exec under `workspace.runtime.exec` and exposes `handle.id` / `getExec(id)`. mjolnir stores its own run record in Durable Object storage, keyed by `runId`, and copies those computer exec ids onto `execIds`. The computer observer (`workspace.runtime.exec.spawn`) is a tracing span, not a durable review log, so flagged runs live in mjolnir storage:
+
+| Key | Value |
+| --- | --- |
+| `mjolnir:run:<runId>` | `{ runId, command, flagged, fallbacks, backend, startedAt, finishedAt, exitCode, execIds }` |
+| `mjolnir:flagged-runs` | `{ ids: string[] }` — flagged `runId`s, oldest first, capped at 1000 |
+
+Query them from the durable object:
+
+```ts
+const result = await mjolnir.exec("tsc --watch");
+if (result.flagged) {
+  // result.fallbacks[0].reason === "unsupported flag --watch"
+}
+
+const stored = await mjolnir.getRun(result.runId);
+const flagged = await mjolnir.listFlaggedRuns();
+```
+
+A run that stays on the worker is stored with `flagged: false` and is omitted from `listFlaggedRuns()`.
+
+PR #5 (Biome) and PR #7 (astro) can adopt this after they merge: replace their local `console.warn` / `console.error` fallback helpers with `noteFallback(deps.env.MJOLNIR, { command, handler, reason, detail })` and prefix stderr with the returned line. `MjolnirRouter.recordFallback` is already on the host binding.
 
 ### Which backend
 
@@ -412,7 +463,7 @@ wrangler secret put GH_WASM_URL
 
 ## What the tests cover
 
-Routing (including mixed pipelines, wrappers, `bash -c`, dynamic words, parse errors, and `npm` / `npx` / `node` staying on the worker), the default command set and customisation, the `gh` module group, host-side `gh.wasm` fetch caching, AI SDK tool wiring, and the container idle lifecycle (start, reuse, reset, destroy, in-flight alarm) with fakes. Constructing `WorkerShellBackend` and `ContainerBackend` is checked against the installed package.
+Routing (including mixed pipelines, wrappers, `bash -c`, dynamic words, parse errors, and `npm` / `npx` / `node` staying on the worker), fallback events for every container handoff (reason logged, structured event stored, run flagged), a worker-only run that is not flagged, the default command set and customisation, the `gh` module group, host-side `gh.wasm` fetch caching, AI SDK tool wiring, and the container idle lifecycle (start, reuse, reset, destroy, in-flight alarm) with fakes. Constructing `WorkerShellBackend` and `ContainerBackend` is checked against the installed package.
 
 `npm ci` is tested with a fake registry and an in-memory R2: a missing tarball is fetched, its integrity is checked, a second run does not fetch it again, a mismatch stores nothing, and the read-only mount serves the file without copying it into the workspace. An emulated `node` runs an `fs/promises` script (`writeFile`, `readFile`, `appendFile`, `mkdir`, `readdir`, `rename`, `symlink`, `readlink`, `lstat`, `realpath`, `access`, `open` / `read`, `chmod`, `copyFile`, `rm`, and `EROFS` on the mount) against that workspace. A second read sees a write made from outside the process, and a file larger than 1 MiB is read in ranges. The preflight sends `require("fs")`, `import "node:fs"`, a local dependency, a `node_modules` dependency, and a dynamic `require` or `import` to the container, and `node` does that before the worker starts. A Miniflare Worker Loader runs the same runtime: the write is visible immediately, the mount write is `EROFS`, and the second read sees the parent's update. `process.exit` codes, `child_process.exec` routed through the shell, `spawnSync` returning `ENOSYS`, `npm run` bin rewriting, container fallback, and `npx` from the cache are covered the same way.
 
