@@ -447,6 +447,27 @@ describe("astro re-review fixes", () => {
     ).toBe("spread, shorthand, or computed key in astro.config.mjs");
   });
 
+  it("falls back when a quoted config key is outside the allow-list", () => {
+    expect(
+      unsupportedAstroConfig(
+        `export default defineConfig({ "outDir": "build", integrations: [asgardSite()] });\n`,
+        "astro.config.mjs",
+      ),
+    ).toBe('config key "outDir" in astro.config.mjs');
+    expect(
+      unsupportedAstroConfig(
+        `export default defineConfig({ 'base': "/docs", integrations: [asgardSite()] });\n`,
+        "astro.config.mjs",
+      ),
+    ).toBe('config key "base" in astro.config.mjs');
+    expect(
+      unsupportedAstroConfig(
+        `export default defineConfig({ "integrations": [asgardSite()] });\n`,
+        "astro.config.mjs",
+      ),
+    ).toBeNull();
+  });
+
   it("reads SVG size from the root tag, not a child stroke-width", () => {
     const nested = new TextEncoder().encode(`<svg viewBox="0 0 24 24" height="24"><path stroke-width="1.5"/></svg>`);
     expect(imageSize(nested, "icon.svg")).toEqual({ width: 24, height: 24 });

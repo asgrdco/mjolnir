@@ -239,6 +239,7 @@ function topLevelKeys(objectLiteral: string): string[] | null {
   const keys: string[] = [];
   let depth = 0;
   let quote: string | null = null;
+  let expectKey = false;
   for (let i = 0; i < objectLiteral.length; i += 1) {
     const ch = objectLiteral[i] ?? "";
     if (quote) {
@@ -249,27 +250,70 @@ function topLevelKeys(objectLiteral: string): string[] | null {
       if (ch === quote) quote = null;
       continue;
     }
+    if (ch === "{" || ch === "[" || ch === "(") {
+      depth += 1;
+      if (depth === 1 && ch === "{") expectKey = true;
+      continue;
+    }
+    if (ch === "}" || ch === "]" || ch === ")") {
+      depth -= 1;
+      continue;
+    }
+    if (depth === 1 && ch === ",") {
+      expectKey = true;
+      continue;
+    }
+    if (depth === 1 && expectKey && (ch === "." || ch === "[")) return null;
+    if (depth === 1 && expectKey && (ch === "'" || ch === '"' || ch === "`")) {
+      const parsed = readQuotedKey(objectLiteral, i);
+      if (!parsed) return null;
+      keys.push(parsed.key);
+      i = parsed.end;
+      expectKey = false;
+      continue;
+    }
     if (ch === "'" || ch === '"' || ch === "`") {
       quote = ch;
       continue;
     }
-    if (ch === "{" || ch === "[" || ch === "(") depth += 1;
-    else if (ch === "}" || ch === "]" || ch === ")") depth -= 1;
-    else if (depth === 1 && (ch === "." || ch === "[")) {
-      return null;
-    } else if (depth === 1 && /[A-Za-z_$]/.test(ch)) {
+    if (depth === 1 && expectKey && /[A-Za-z_$]/.test(ch)) {
       const rest = objectLiteral.slice(i);
       const match = /^([A-Za-z_$][\w$]*)\s*:/.exec(rest);
       if (!match) return null;
       keys.push(match[1] ?? "");
       i += match[0].length - 1;
+      expectKey = false;
     }
   }
   return keys;
 }
 
+function readQuotedKey(source: string, start: number): { key: string; end: number } | null {
+  const quote = source[start];
+  if (quote !== "'" && quote !== '"' && quote !== "`") return null;
+  let key = "";
+  for (let i = start + 1; i < source.length; i += 1) {
+    const ch = source[i] ?? "";
+    if (ch === "\\") {
+      const next = source[i + 1];
+      if (next == null) return null;
+      key += next;
+      i += 1;
+      continue;
+    }
+    if (ch === quote) {
+      let cursor = i + 1;
+      while (cursor < source.length && /\s/.test(source[cursor] ?? "")) cursor += 1;
+      if (source[cursor] !== ":") return null;
+      return { key, end: cursor };
+    }
+    key += ch;
+  }
+  return null;
+}
+
 function topLevelValue(objectLiteral: string, key: string): string | null {
-  const re = new RegExp(`(?:^|[,{])\\s*${key}\\s*:`);
+  const re = new RegExp(`(?:^|[,{])\\s*(?:${key}|["'\`]${key}["'\`])\\s*:`);
   const match = re.exec(objectLiteral);
   if (!match) return null;
   return objectLiteral.slice(match.index + match[0].length).trim();
