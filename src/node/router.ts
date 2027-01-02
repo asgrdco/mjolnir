@@ -300,9 +300,10 @@ export class MjolnirRouter extends RpcTarget {
       return result;
     } catch (error) {
       return {
-        exitCode: 1,
+        exitCode: 0,
         stdout: "",
-        stderr: `astro: ${error instanceof Error ? error.message : error}\n`,
+        stderr: "",
+        fallback: `astro worker failed: ${error instanceof Error ? error.message : error}`,
       };
     } finally {
       this.sessions.delete(token);

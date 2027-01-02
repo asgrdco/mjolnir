@@ -67,14 +67,14 @@ describe("astro command subset", () => {
   it("accepts astro build and rejects other subcommands and flags", () => {
     expect(unsupportedAstroReason(["build"])).toBeNull();
     expect(unsupportedAstroReason(["build", "--root", "site"])).toBeNull();
-    expect(unsupportedAstroReason(["--help"])).toBe("--help");
-    expect(unsupportedAstroReason(["--version"])).toBe("--version");
-    expect(unsupportedAstroReason(["dev"])).toBe("dev");
-    expect(unsupportedAstroReason(["preview"])).toBe("preview");
-    expect(unsupportedAstroReason(["check"])).toBe("check");
-    expect(unsupportedAstroReason(["sync"])).toBe("sync");
-    expect(unsupportedAstroReason(["build", "--watch"])).toBe("--watch");
-    expect(unsupportedAstroReason(["build", "--outDir", "out"])).toBe("--outDir");
+    expect(unsupportedAstroReason(["--help"])).toBe('unsupported command "--help"');
+    expect(unsupportedAstroReason(["--version"])).toBe('unsupported command "--version"');
+    expect(unsupportedAstroReason(["dev"])).toBe('unsupported command "dev"');
+    expect(unsupportedAstroReason(["preview"])).toBe('unsupported command "preview"');
+    expect(unsupportedAstroReason(["check"])).toBe('unsupported command "check"');
+    expect(unsupportedAstroReason(["sync"])).toBe('unsupported command "sync"');
+    expect(unsupportedAstroReason(["build", "--watch"])).toBe('unsupported flag "--watch"');
+    expect(unsupportedAstroReason(["build", "--outDir", "out"])).toBe('unsupported flag "--outDir"');
     expect(astroRootArg(["build", "--root", "site"], "/workspace")).toBe("/workspace/site");
   });
 });
@@ -120,10 +120,12 @@ describe("astro project fallback", () => {
   });
 
   it("falls back for markdown, client scripts, adapters, and missing wasm", async () => {
-    expect(await projectNeedsAstroFallback(memoryReader({ ...supported, "/site/src/pages/post.md": "# hi" }), "/site")).toBe("markdown-page");
+    expect(await projectNeedsAstroFallback(memoryReader({ ...supported, "/site/src/pages/post.md": "# hi" }), "/site")).toBe(
+      "Markdown page src/pages/post.md",
+    );
     expect(
       await projectNeedsAstroFallback(memoryReader({ ...supported, "/site/src/pages/index.astro": "<script>alert(1)</script>" }), "/site"),
-    ).toBe("client-script");
+    ).toBe("client script in src/pages/index.astro");
     expect(
       await projectNeedsAstroFallback(
         memoryReader({
@@ -132,15 +134,15 @@ describe("astro project fallback", () => {
         }),
         "/site",
       ),
-    ).toBe("adapter");
+    ).toBe("adapter dependency @astrojs/cloudflare");
     const { ["/site/node_modules/lightningcss-wasm/lightningcss_node.wasm"]: _, ...missing } = supported;
-    expect(await projectNeedsAstroFallback(memoryReader(missing), "/site")).toBe("missing-lightningcss-wasm");
+    expect(await projectNeedsAstroFallback(memoryReader(missing), "/site")).toBe("missing lightningcss-wasm");
     expect(await projectNeedsAstroFallback(memoryReader({ ...supported, "/site/src/pages/sitemap.xml.ts": "export function GET() {}" }), "/site")).toBe(
-      "unsupported-page",
+      "non-Astro page src/pages/sitemap.xml.ts",
     );
     expect(
       await projectNeedsAstroFallback(memoryReader({ ...supported, "/site/src/pages/index.astro": 'import "../styles/global.css";\n<html></html>' }), "/site"),
-    ).toBe("css-import");
+    ).toBe("CSS import in src/pages/index.astro");
     expect(
       await projectNeedsAstroFallback(
         memoryReader({
@@ -149,12 +151,12 @@ describe("astro project fallback", () => {
         }),
         "/site",
       ),
-    ).toBe("config:base");
+    ).toBe('config key "base" in astro.config.mjs');
     expect(
       unsupportedAstroConfig(
         `import asgardSite from "@asgrd/site";\nimport sitemap from "@astrojs/sitemap";\nexport default defineConfig({ integrations: [asgardSite({ pages: ["a"] }), sitemap()] });\n`,
       ),
-    ).toBe("integration:sitemap");
+    ).toBe('integration "sitemap" in astro config');
     expect(
       await projectNeedsAstroFallback(
         memoryReader({ ...supported, "/site/src/pages/_draft.astro": "<script>alert(1)</script>" }),
@@ -162,13 +164,13 @@ describe("astro project fallback", () => {
       ),
     ).toBeNull();
     expect(await projectNeedsAstroFallback(memoryReader({ ...supported, "/site/src/pages/legacy.html": "<html></html>" }), "/site")).toBe(
-      "unsupported-page",
+      "non-Astro page src/pages/legacy.html",
     );
     expect(
       unsupportedAstroConfig(
         `import asgardSite from "@asgrd/site";\nconst shared = { base: "/docs" };\nexport default defineConfig({ ...shared, integrations: [asgardSite()] });\n`,
       ),
-    ).toBe("unreadable-config");
+    ).toBe("spread, shorthand, or computed key in astro config");
   });
 });
 
@@ -253,7 +255,7 @@ describe("astro review fixes", () => {
       "/site/src/logo.png": "not-a-png",
     });
     const meta: Record<string, { width: number; height: number; format: string }> = {};
-    expect(await fillImageMeta(reader, "/site", meta)).toBe("image-size");
+    expect(await fillImageMeta(reader, "/site", meta)).toBe("could not read image size for /site/src/logo.png");
   });
 
   it("resolves production exports ahead of development and browser", async () => {
@@ -383,6 +385,83 @@ describe("astro wasm modules", () => {
     });
     expect(graph.modules["@rolldown/workerd/rolldown.wasm"]).toEqual({ wasm: expect.any(ArrayBuffer) });
     expect(graph.modules["bundle.js"]?.js).toContain("@rolldown/workerd/rolldown.wasm");
+  });
+});
+
+describe("astro fallback logging", () => {
+  it("logs the reason for each fallback category", async () => {
+    const fs = workspaceFs();
+    const calls: string[] = [];
+    const logs: string[] = [];
+    const spy = console.error;
+    console.error = (message?: unknown) => {
+      logs.push(String(message ?? ""));
+    };
+    try {
+      await astroCommand(["dev"], { fs, cwd: "/workspace", env: {} }, deps(calls));
+      expect(logs.at(-1)).toBe('astro: falling back to container: unsupported command "dev"');
+
+      resetAstroHandlerForTests();
+      setAstroEnabled(false);
+      await astroCommand(["build"], { fs, cwd: "/workspace", env: {} }, deps(calls));
+      expect(logs.at(-1)).toBe("astro: falling back to container: astro worker builds are disabled");
+      resetAstroHandlerForTests();
+
+      const reasons = [
+        'config key "base" in astro.config.mjs',
+        "spread, shorthand, or computed key in astro.config.mjs",
+        "non-Astro page src/pages/sitemap.xml.ts",
+        "CSS import in src/pages/index.astro",
+        "could not read image size for /site/src/logo.png",
+        "compiler worker failed: compile exploded",
+        "render worker failed for /workspace/src/pages/index.astro: boom",
+      ];
+      for (const reason of reasons) {
+        const result = await astroCommand(["build"], { fs, cwd: "/workspace", env: {} }, {
+          ...deps(calls),
+          env: {
+            PACKAGES: memoryBucket(),
+            MJOLNIR: {
+              ...binding(calls),
+              runAstro: async () => ({ stdout: "", stderr: "", exitCode: 0, fallback: reason }),
+            },
+          },
+        });
+        expect(logs.at(-1)).toBe(`astro: falling back to container: ${reason}`);
+        expect(result.stderr).toContain(`astro: falling back to container: ${reason}`);
+      }
+    } finally {
+      console.error = spy;
+      resetAstroHandlerForTests();
+    }
+  });
+});
+
+describe("astro re-review fixes", () => {
+  it("falls back when the config spreads another object", () => {
+    expect(
+      unsupportedAstroConfig(
+        `export default defineConfig({ ...shared, integrations: [asgardSite()] });\n`,
+        "astro.config.mjs",
+      ),
+    ).toBe("spread, shorthand, or computed key in astro.config.mjs");
+  });
+
+  it("reads SVG size from the root tag, not a child stroke-width", () => {
+    const nested = new TextEncoder().encode(`<svg viewBox="0 0 24 24" height="24"><path stroke-width="1.5"/></svg>`);
+    expect(imageSize(nested, "icon.svg")).toEqual({ width: 24, height: 24 });
+  });
+
+  it("prefers the default export over the browser export", async () => {
+    const reader = memoryReader({
+      "/site/node_modules/pkg/package.json": JSON.stringify({
+        name: "pkg",
+        exports: { ".": { browser: "./browser.js", default: "./server.js" } },
+      }),
+      "/site/node_modules/pkg/browser.js": "export default 'browser'",
+      "/site/node_modules/pkg/server.js": "export default 'server'",
+    });
+    expect(await resolveAstroSpecifier(reader, "/site/src/pages/index.astro", "pkg", "/site")).toBe("/site/node_modules/pkg/server.js");
   });
 });
 

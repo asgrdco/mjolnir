@@ -28,17 +28,17 @@ export interface DetectReader {
 /** Why this `astro` invocation cannot stay on the worker, or null when it can. */
 export function unsupportedAstroReason(args: readonly string[]): string | null {
   const cleaned = args.filter((arg) => arg !== "--");
-  if (!cleaned.length) return "missing-command";
+  if (!cleaned.length) return "missing astro subcommand";
   const command = cleaned[0] ?? "";
-  if (command !== "build") return UNSUPPORTED_COMMANDS.has(command) ? command : command;
+  if (command !== "build") return `unsupported command "${command}"`;
   for (let i = 1; i < cleaned.length; i += 1) {
     const arg = cleaned[i] ?? "";
     if (arg === "--root" || arg.startsWith("--root=")) {
       if (arg === "--root") i += 1;
       continue;
     }
-    if (UNSUPPORTED_FLAGS.has(arg) || arg.startsWith("--outDir=") || arg.startsWith("--watch")) return arg;
-    if (arg.startsWith("-")) return arg;
+    if (UNSUPPORTED_FLAGS.has(arg) || arg.startsWith("--outDir=") || arg.startsWith("--watch")) return `unsupported flag "${arg}"`;
+    if (arg.startsWith("-")) return `unsupported flag "${arg}"`;
   }
   return null;
 }
@@ -65,52 +65,47 @@ export function astroRootArg(args: readonly string[], cwd: string): string {
  */
 export async function projectNeedsAstroFallback(reader: DetectReader, root: string): Promise<string | null> {
   const pkg = await readJson(reader, posix.join(root, "package.json"));
-  if (!pkg) return "missing-package";
+  if (!pkg) return "package.json is missing";
   const deps = {
     ...(pkg.dependencies as Record<string, string> | undefined),
     ...(pkg.devDependencies as Record<string, string> | undefined),
   };
-  if (!deps.astro) return "missing-astro";
-  if (!deps["@asgrd/site"]) return "missing-asgrd-site";
-  if (deps["@astrojs/cloudflare"] || deps["@astrojs/node"] || deps["@astrojs/vercel"] || deps["@astrojs/netlify"]) {
-    return "adapter";
-  }
-  if (deps.tailwindcss || deps["@astrojs/tailwind"] || deps["@tailwindcss/vite"] || deps.postcss || deps.sass || deps.less) {
-    return "css-pipeline";
-  }
-  if (deps["@astrojs/mdx"] || deps["@astrojs/react"] || deps["@astrojs/vue"] || deps["@astrojs/svelte"] || deps["@astrojs/preact"]) {
-    return "unsupported-integration";
-  }
+  if (!deps.astro) return "package.json does not depend on astro";
+  if (!deps["@asgrd/site"]) return "package.json does not depend on @asgrd/site";
+  const adapter = ["@astrojs/cloudflare", "@astrojs/node", "@astrojs/vercel", "@astrojs/netlify"].find((name) => deps[name]);
+  if (adapter) return `adapter dependency ${adapter}`;
+  const cssDep = ["tailwindcss", "@astrojs/tailwind", "@tailwindcss/vite", "postcss", "sass", "less"].find((name) => deps[name]);
+  if (cssDep) return `CSS pipeline dependency ${cssDep}`;
+  const integration = ["@astrojs/mdx", "@astrojs/react", "@astrojs/vue", "@astrojs/svelte", "@astrojs/preact"].find((name) => deps[name]);
+  if (integration) return `unsupported integration ${integration}`;
 
-  const config = await readAstroConfig(reader, root);
-  if (!config) return "missing-config";
-  const configFallback = unsupportedAstroConfig(config);
+  const configFile = await readAstroConfigFile(reader, root);
+  if (!configFile) return "astro config is missing";
+  const configFallback = unsupportedAstroConfig(configFile.text, configFile.name);
   if (configFallback) return configFallback;
 
-  if (await exists(reader, posix.join(root, "tailwind.config.js"))) return "tailwind";
-  if (await exists(reader, posix.join(root, "tailwind.config.mjs"))) return "tailwind";
-  if (await exists(reader, posix.join(root, "postcss.config.js"))) return "postcss";
-  if (await exists(reader, posix.join(root, "postcss.config.mjs"))) return "postcss";
-  if (await exists(reader, posix.join(root, "postcss.config.cjs"))) return "postcss";
+  for (const name of ["tailwind.config.js", "tailwind.config.mjs", "postcss.config.js", "postcss.config.mjs", "postcss.config.cjs"]) {
+    if (await exists(reader, posix.join(root, name))) return `${name} is present`;
+  }
 
   const pagesDir = posix.join(root, "src/pages");
   const pages = await walkFiles(reader, pagesDir);
   if (!pages.some((file) => file.endsWith(".astro") && !isPrivatePagePath(file.slice(pagesDir.length + 1)))) {
-    return "no-astro-pages";
+    return "no static .astro pages under src/pages";
   }
   for (const file of pages) {
     const rel = file.slice(pagesDir.length + 1);
     if (isPrivatePagePath(rel)) continue;
-    if (file.endsWith(".md") || file.endsWith(".mdx") || file.endsWith(".markdown")) return "markdown-page";
-    if (file.includes("[") && file.includes("]")) return "dynamic-route";
-    if (!file.endsWith(".astro")) return "unsupported-page";
+    if (file.endsWith(".md") || file.endsWith(".mdx") || file.endsWith(".markdown")) return `Markdown page src/pages/${rel}`;
+    if (file.includes("[") && file.includes("]")) return `dynamic route src/pages/${rel}`;
+    if (!file.endsWith(".astro")) return `non-Astro page src/pages/${rel}`;
     const text = await readText(reader, file);
     if (!text) continue;
-    if (SCRIPT_RE.test(text)) return "client-script";
-    if (CLIENT_RE.test(text)) return "client-island";
-    if (PREPROCESS_RE.test(text)) return "css-preprocessor";
-    if (GET_STATIC_PATHS_RE.test(text)) return "getStaticPaths";
-    if (CSS_IMPORT_RE.test(text)) return "css-import";
+    if (SCRIPT_RE.test(text)) return `client script in src/pages/${rel}`;
+    if (CLIENT_RE.test(text)) return `client island in src/pages/${rel}`;
+    if (PREPROCESS_RE.test(text)) return `CSS preprocessor in src/pages/${rel}`;
+    if (GET_STATIC_PATHS_RE.test(text)) return `getStaticPaths in src/pages/${rel}`;
+    if (CSS_IMPORT_RE.test(text)) return `CSS import in src/pages/${rel}`;
   }
 
   const srcFiles = await walkFiles(reader, posix.join(root, "src"));
@@ -119,20 +114,21 @@ export async function projectNeedsAstroFallback(reader: DetectReader, root: stri
     if (file.endsWith(".astro") || file.endsWith(".ts") || file.endsWith(".js") || file.endsWith(".mjs")) {
       const text = await readText(reader, file);
       if (!text) continue;
+      const rel = file.slice(posix.join(root, "src").length + 1);
       if (file.endsWith(".astro")) {
-        if (SCRIPT_RE.test(text)) return "client-script";
-        if (CLIENT_RE.test(text)) return "client-island";
-        if (PREPROCESS_RE.test(text)) return "css-preprocessor";
+        if (SCRIPT_RE.test(text)) return `client script in src/${rel}`;
+        if (CLIENT_RE.test(text)) return `client island in src/${rel}`;
+        if (PREPROCESS_RE.test(text)) return `CSS preprocessor in src/${rel}`;
       }
-      if (CSS_IMPORT_RE.test(text)) return "css-import";
+      if (CSS_IMPORT_RE.test(text)) return `CSS import in src/${rel}`;
     }
-    if (/\.(scss|sass|less|styl)$/.test(file)) return "css-preprocessor";
+    if (/\.(scss|sass|less|styl)$/.test(file)) return `CSS preprocessor file ${file.slice(root.length + 1)}`;
   }
 
   const wasm = await missingWasm(reader, root);
   if (wasm) return wasm;
   const site = await readText(reader, posix.join(root, "node_modules/@asgrd/site/dist/astro/files.js"));
-  if (site && /from ["']node:fs["']/.test(site) && !/fs\/promises/.test(site)) return "sync-asgrd-site";
+  if (site && /from ["']node:fs["']/.test(site) && !/fs\/promises/.test(site)) return "@asgrd/site still imports node:fs";
   return null;
 }
 
@@ -141,14 +137,14 @@ async function missingWasm(reader: DetectReader, root: string): Promise<string |
     "node_modules/@astrojs/compiler-binding-wasm32-wasi/astro.wasm32-wasi.wasm",
     "node_modules/@astrojs/compiler-rs/node_modules/@astrojs/compiler-binding-wasm32-wasi/astro.wasm32-wasi.wasm",
   ]);
-  if (!compiler) return "missing-compiler-wasm";
+  if (!compiler) return "missing @astrojs/compiler-binding-wasm32-wasi";
   const rolldown = await findFirst(reader, root, [
     "node_modules/@rolldown/workerd/dist/rolldown-binding.wasm32-emscripten.wasm",
     "node_modules/@rolldown/workerd/dist/workerd/rolldown.wasm",
   ]);
-  if (!rolldown) return "missing-rolldown-wasm";
+  if (!rolldown) return "missing @rolldown/workerd WASM";
   const css = await findFirst(reader, root, ["node_modules/lightningcss-wasm/lightningcss_node.wasm"]);
-  if (!css) return "missing-lightningcss-wasm";
+  if (!css) return "missing lightningcss-wasm";
   return null;
 }
 
@@ -177,24 +173,24 @@ async function findFirst(reader: DetectReader, root: string, rels: string[]): Pr
 }
 
 /** Fall back when the config sets anything besides `integrations: [asgardSite()]`. */
-export function unsupportedAstroConfig(config: string): string | null {
-  if (/\boutput\s*:\s*['"](?:server|hybrid)['"]/.test(config)) return "non-static-output";
-  if (/\badapter\s*:/.test(config)) return "adapter";
+export function unsupportedAstroConfig(config: string, file = "astro config"): string | null {
+  if (/\boutput\s*:\s*['"](?:server|hybrid)['"]/.test(config)) return `non-static output in ${file}`;
+  if (/\badapter\s*:/.test(config)) return `adapter in ${file}`;
   const object = configObjectLiteral(config);
-  if (!object) return "unreadable-config";
+  if (!object) return `unreadable ${file}`;
   const keys = topLevelKeys(object);
-  if (!keys) return "unreadable-config";
+  if (!keys) return `spread, shorthand, or computed key in ${file}`;
   for (const key of keys) {
-    if (!ALLOWED_CONFIG_KEYS.has(key)) return `config:${key}`;
+    if (!ALLOWED_CONFIG_KEYS.has(key)) return `config key "${key}" in ${file}`;
   }
   const integrations = topLevelValue(object, "integrations");
-  if (!integrations || !integrations.startsWith("[")) return "unreadable-integrations";
+  if (!integrations || !integrations.startsWith("[")) return `unreadable integrations list in ${file}`;
   const inner = matchingSlice(integrations, 0, "[", "]");
-  if (inner == null) return "unreadable-integrations";
+  if (inner == null) return `unreadable integrations list in ${file}`;
   const names = [...inner.matchAll(/([A-Za-z_$][\w$]*)\s*\(/g)].map((match) => match[1] ?? "");
-  if (!names.length) return "missing-asgrd-integration";
+  if (!names.length) return `missing asgardSite integration in ${file}`;
   for (const name of names) {
-    if (name !== "asgardSite") return `integration:${name}`;
+    if (name !== "asgardSite") return `integration "${name}" in ${file}`;
   }
   return null;
 }
@@ -279,10 +275,10 @@ function topLevelValue(objectLiteral: string, key: string): string | null {
   return objectLiteral.slice(match.index + match[0].length).trim();
 }
 
-async function readAstroConfig(reader: DetectReader, root: string): Promise<string | null> {
+async function readAstroConfigFile(reader: DetectReader, root: string): Promise<{ name: string; text: string } | null> {
   for (const name of ["astro.config.mjs", "astro.config.js", "astro.config.ts", "astro.config.mts"]) {
     const text = await readText(reader, posix.join(root, name));
-    if (text) return text;
+    if (text) return { name, text };
   }
   return null;
 }

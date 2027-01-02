@@ -50,10 +50,10 @@ export async function runAstroJob(
   if (fallback) return { stdout: "", stderr: "", exitCode: 0, fallback };
 
   const wasmPaths = await findWasmPaths(reader, input.root);
-  if (!wasmPaths) return { stdout: "", stderr: "", exitCode: 0, fallback: "missing-wasm" };
+  if (!wasmPaths) return { stdout: "", stderr: "", exitCode: 0, fallback: "required WASM packages are missing" };
 
   const pages = await discoverPages(reader, input.root);
-  if (!pages.length) return { stdout: "", stderr: "astro: no static pages found\n", exitCode: 1 };
+  if (!pages.length) return { stdout: "", stderr: "", exitCode: 0, fallback: "no static .astro pages under src/pages" };
 
   const compilerWasm = await readRequired(bridge, wasmPaths.compiler);
   const rolldownWasm = await readRequired(bridge, wasmPaths.rolldown);
@@ -65,7 +65,7 @@ export async function runAstroJob(
     body: { root: input.root, contentDir: posix.join(input.root, "content") },
   })) as { module?: string; css?: string; error?: string };
   if (content.error || !content.module) {
-    return { stdout: "", stderr: `astro: ${content.error ?? "content load failed"}\n`, exitCode: 1 };
+    return { stdout: "", stderr: "", exitCode: 0, fallback: `content worker failed: ${content.error ?? "content load failed"}` };
   }
 
   const astroFiles = await collectAstroSources(reader, input.root);
@@ -81,12 +81,12 @@ export async function runAstroJob(
     },
   })) as { files?: Array<{ filename: string; code: string; css: string[]; scripts: unknown[] }>; error?: string };
   if (compiled.error || !compiled.files) {
-    return { stdout: "", stderr: `astro: ${compiled.error ?? "compile failed"}\n`, exitCode: 1 };
+    return { stdout: "", stderr: "", exitCode: 0, fallback: `compiler worker failed: ${compiled.error ?? "compile failed"}` };
   }
   for (const file of compiled.files) {
     const scripts = (file.scripts ?? []) as Array<{ code?: string } | string>;
     if (!file.filename.includes("/node_modules/") && scripts.some((script) => (typeof script === "string" ? script : script.code)?.trim())) {
-      return { stdout: "", stderr: "", exitCode: 0, fallback: "hoisted-script" };
+      return { stdout: "", stderr: "", exitCode: 0, fallback: `hoisted client script in ${file.filename}` };
     }
   }
   const compiledMap = Object.fromEntries(compiled.files.map((file) => [file.filename, cleanCompiled(file.code)]));
@@ -94,7 +94,7 @@ export async function runAstroJob(
 
   const extra = await compileReachableAstro(reader, input.root, compiledMap, launch, compilerWasm);
   if (extra.fallback) return { stdout: "", stderr: "", exitCode: 0, fallback: extra.fallback };
-  if (extra.error) return { stdout: "", stderr: `astro: ${extra.error}\n`, exitCode: 1 };
+  if (extra.error) return { stdout: "", stderr: "", exitCode: 0, fallback: `compiler worker failed: ${extra.error}` };
   Object.assign(compiledMap, extra.compiled);
   Object.assign(cssByFile, extra.css);
 
@@ -126,13 +126,14 @@ export async function runAstroJob(
       error?: string;
     };
     if (bundled.error?.includes("uncompiled-astro:") || bundled.error?.includes("css-import:")) {
-      return { stdout: "", stderr: "", exitCode: 0, fallback: bundled.error.includes("css-import:") ? "css-import" : "uncompiled-astro" };
+      const detail = bundled.error.includes("css-import:") ? "CSS import" : "uncompiled .astro import";
+      return { stdout: "", stderr: "", exitCode: 0, fallback: `${detail} while bundling ${page.file}` };
     }
     if (bundled.error || !bundled.files) {
-      return { stdout: "", stderr: `astro: ${bundled.error ?? "bundle failed"}\n`, exitCode: 1 };
+      return { stdout: "", stderr: "", exitCode: 0, fallback: `bundler worker failed for ${page.file}: ${bundled.error ?? "bundle failed"}` };
     }
     const chunk = bundled.files.find((file) => file.type === "chunk" && file.code);
-    if (!chunk?.code) return { stdout: "", stderr: "astro: bundler produced no JavaScript\n", exitCode: 1 };
+    if (!chunk?.code) return { stdout: "", stderr: "", exitCode: 0, fallback: `bundler produced no JavaScript for ${page.file}` };
     const assets = new Map<string, { fileName: string; bytes: Uint8Array }>();
     for (const file of bundled.files) {
       if (file.type === "asset" && file.sourceBase64) {
@@ -142,7 +143,7 @@ export async function runAstroJob(
     let code = chunk.code;
     const mapped = emittedImageAssets(bundled.images ?? [], assets);
     if (typeof mapped === "string") {
-      return { stdout: "", stderr: `astro: ${mapped}\n`, exitCode: 1 };
+      return { stdout: "", stderr: "", exitCode: 0, fallback: `${mapped} while bundling ${page.file}` };
     }
     const emittedByPath = mapped;
     for (const [fsPath, info] of bundled.images ?? []) {
@@ -163,7 +164,7 @@ export async function runAstroJob(
       body: { css: "" },
     })) as { html?: string; images?: Array<{ originalPath?: string; hash?: string; finalPath?: string; originalSrcPath?: string }>; error?: string };
     if (rendered.error || !rendered.html) {
-      return { stdout: "", stderr: `astro: ${rendered.error ?? "render failed"}\n`, exitCode: 1 };
+      return { stdout: "", stderr: "", exitCode: 0, fallback: `render worker failed for ${page.file}: ${rendered.error ?? "render failed"}` };
     }
 
     const sheets = usedCss.split("\n\u0000\n");
@@ -175,7 +176,7 @@ export async function runAstroJob(
       body: { pages: { [`${page.route}:design`]: designSheet, [`${page.route}:page`]: pageSheet } },
     })) as { pages?: Record<string, string>; error?: string };
     if (minified.error || !minified.pages) {
-      return { stdout: "", stderr: `astro: ${minified.error ?? "css failed"}\n`, exitCode: 1 };
+      return { stdout: "", stderr: "", exitCode: 0, fallback: `CSS worker failed for ${page.file}: ${minified.error ?? "css failed"}` };
     }
     let html = rendered.html;
     const designCss = minified.pages[`${page.route}:design`] ?? "";
@@ -194,7 +195,7 @@ export async function runAstroJob(
         emittedByPath.get(original.startsWith("/") ? original : posix.join(input.root, original)) ??
         [...emittedByPath.entries()].find(([key]) => key === original || key.endsWith(original))?.[1];
       if (!bundlerFile) {
-        return { stdout: "", stderr: `astro: missing bundled image for ${original}\n`, exitCode: 1 };
+        return { stdout: "", stderr: "", exitCode: 0, fallback: `missing bundled image for ${original}` };
       }
       const currentUrl = `/${bundlerFile.fileName.replace(/^\//, "")}`;
       const finalPath = image.finalPath || propsToFilename(currentUrl, transformHash);
@@ -211,7 +212,7 @@ export async function runAstroJob(
   }
 
   const written = await writeDist(bridge, input.root, outputs);
-  if (written) return { stdout: "", stderr: `astro: ${written}\n`, exitCode: 1 };
+  if (written) return { stdout: "", stderr: "", exitCode: 0, fallback: `failed to write dist: ${written}` };
   const lines = [
     `astro  worker build`,
     ` output: static`,
@@ -367,14 +368,16 @@ async function compileReachableAstro(
       }
       const resolved = await resolveAstroSpecifier(reader as never, file, hit.spec, root);
       if (!resolved) {
-        if (hit.spec.endsWith(".astro") && !hit.spec.includes("${")) return { compiled, css, fallback: "uncompiled-astro" };
+        if (hit.spec.endsWith(".astro") && !hit.spec.includes("${")) {
+          return { compiled, css, fallback: `unresolved .astro import "${hit.spec}" from ${file}` };
+        }
         continue;
       }
       if (seen.has(resolved)) continue;
       seen.add(resolved);
       if (resolved.endsWith(".astro")) {
         const source = await readText(reader, resolved);
-        if (!source) return { compiled, css, fallback: "uncompiled-astro" };
+        if (!source) return { compiled, css, fallback: `could not read .astro file ${resolved}` };
         missing.push({ path: resolved, source });
       } else if (/\.[cm]?[jt]s$/.test(resolved)) {
         queue.push(resolved);
@@ -398,7 +401,7 @@ async function compileReachableAstro(
   for (const file of result.files) {
     const scripts = (file.scripts ?? []) as Array<{ code?: string } | string>;
     if (!file.filename.includes("/node_modules/") && scripts.some((script) => (typeof script === "string" ? script : script.code)?.trim())) {
-      return { compiled, css, fallback: "hoisted-script" };
+      return { compiled, css, fallback: `hoisted client script in ${file.filename}` };
     }
     compiled[file.filename] = cleanCompiled(file.code);
     css[file.filename] = file.css;
@@ -456,7 +459,7 @@ export async function fillImageMeta(
     const bytes = await reader.read(file);
     if (!bytes) continue;
     const size = imageSize(bytes, file);
-    if (!size) return "image-size";
+    if (!size) return `could not read image size for ${file}`;
     out[file] = { width: size.width, height: size.height, format: imageFormat(file) };
   }
   return null;

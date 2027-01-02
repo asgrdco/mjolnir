@@ -35,18 +35,22 @@ export const astroHandler: WorkerCliHandler = {
 };
 
 export async function astroCommand(args: string[], ctx: CommandCtx, deps: NodeDeps): Promise<CommandResult> {
-  const fallback = async () =>
-    deps.env.MJOLNIR.exec(["astro", ...args].map(quoteSh).join(" "), {
+  const fallback = async (reason: string) => {
+    const line = `astro: falling back to container: ${reason}`;
+    console.error(line);
+    const result = await deps.env.MJOLNIR.exec(["astro", ...args].map(quoteSh).join(" "), {
       cwd: ctx.cwd,
       env: envRecord(ctx.env),
       backend: "container",
     });
+    return { ...result, stderr: `${line}\n${result.stderr}` };
+  };
 
-  if (!astroEnabled) return fallback();
+  if (!astroEnabled) return fallback("astro worker builds are disabled");
   const unsupported = unsupportedAstroReason(args);
-  if (unsupported) return fallback();
-  if (args[0] !== "build") return fallback();
-  if (!deps.env.MJOLNIR.runAstro) return fallback();
+  if (unsupported) return fallback(unsupported);
+  if (args[0] !== "build") return fallback(`unsupported command "${args[0] ?? ""}"`);
+  if (!deps.env.MJOLNIR.runAstro) return fallback("astro worker runner is unavailable");
 
   const root = astroRootArg(args, ctx.cwd);
   const manifest = await findManifest(ctx.fs, ctx.cwd);
@@ -65,14 +69,11 @@ export async function astroCommand(args: string[], ctx: CommandCtx, deps: NodeDe
       env: envRecord(ctx.env),
       bridge,
     });
-    if (result.fallback) return fallback();
+    if (result.fallback) return fallback(result.fallback);
+    if (result.exitCode !== 0) return fallback(result.stderr.trim() || "astro worker build failed");
     return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
   } catch (error) {
-    return {
-      stdout: "",
-      stderr: `astro: ${error instanceof Error ? error.message : error}\n`,
-      exitCode: 1,
-    };
+    return fallback(`astro worker failed: ${error instanceof Error ? error.message : error}`);
   }
 }
 
